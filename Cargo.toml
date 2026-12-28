@@ -1,0 +1,20 @@
+[package]
+name = "nyrak"
+version = "0.1.0"
+edition = "2021"
+description = "Nyrak — modular, zero-dependency pure-Rust CPU inference framework for LLMs and SLMs"
+license = "MIT"
+
+[lib]
+name = "nyrak"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nyrak"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

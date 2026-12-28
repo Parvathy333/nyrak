@@ -1,0 +1,31 @@
+//! Nyrak — modular, zero-dependency pure-Rust CPU inference framework for LLMs and SLMs.
+
+pub mod backend;
+pub mod doctor;
+pub mod error;
+pub mod generate;
+pub mod gguf;
+pub mod gpt;
+pub mod llama;
+pub mod model;
+pub mod quant;
+pub mod registry;
+pub mod sampler;
+pub mod speculate;
+pub mod tensor;
+pub mod tokenizer;
+
+pub use backend::{cpu::CpuBackend, pool::ThreadPool, simd, Backend};
+pub use doctor::{FitVerdict, HostInfo, PreflightReport};
+pub use error::{NyrakError, Result};
+pub use generate::{generate_tokens, GenerationStats};
+pub use gguf::{GgmlType, GgufFile, GgufTensorInfo, GgufValue};
+pub use gpt::{GptLayerWeights, GptModel, GptWeights};
+pub use llama::{LlamaLayerWeights, LlamaModel, LlamaWeights, RopeMode, WeightMatrix};
+pub use model::{Architecture, Model, ModelConfig};
+pub use quant::{Q4_0Block, Q4_0Matrix, Q8_0Block, Q8_0Matrix, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE};
+pub use registry::{load_model_auto, LoadedModel};
+pub use sampler::{Sampler, SamplerConfig};
+pub use speculate::{generate_speculative, SpeculateStats};
+pub use tensor::{Tensor, TensorView, TensorViewMut};
+pub use tokenizer::Tokenizer;

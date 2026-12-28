@@ -1,0 +1,87 @@
+pub mod cpu;
+pub mod pool;
+pub mod simd;
+
+use crate::error::Result;
+use crate::quant::{Q4_0Matrix, Q8_0Matrix};
+
+/// Hardware/kernel abstraction separating model architectures from execution kernels.
+pub trait Backend {
+    fn name(&self) -> &'static str;
+
+    /// Matrix-vector multiply: `y[m] = sum_k W[m, k] * x[k]`.
+    fn matvec(&self, w: &[f32], rows: usize, cols: usize, x: &[f32], y: &mut [f32]) -> Result<()>;
+
+    /// Quantized matrix-vector multiply: `y = W_q8 * x`.
+    fn matvec_q8_0(&self, w: &Q8_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()>;
+
+    /// Quantized matrix-vector multiply: `y = W_q4 * x`.
+    fn matvec_q4_0(&self, w: &Q4_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()>;
+
+    /// Matrix-matrix multiply: `c[m, n] = sum_k a[m, k] * b[k, n]`.
+    fn matmul(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()>;
+
+    /// Root Mean Square normalization (Llama-family).
+    fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<()>;
+
+    /// Layer normalization with weight and optional bias (GPT-family).
+    fn layernorm(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        eps: f32,
+        out: &mut [f32],
+    ) -> Result<()>;
+
+    /// In-place SiLU activation: `x * sigmoid(x)`.
+    fn silu(&self, x: &mut [f32]);
+
+    /// In-place exact GELU activation: `0.5 * x * (1 + erf(x / sqrt(2)))`.
+    fn gelu_exact(&self, x: &mut [f32]);
+
+    /// In-place numerically stable softmax.
+    fn softmax(&self, x: &mut [f32]) -> Result<()>;
+
+    /// In-place Rotary Positional Embedding (RoPE) on a single head vector at `pos`.
+    fn rope(&self, vec: &mut [f32], pos: usize, head_dim: usize, theta: f32) -> Result<()>;
+
+    /// Looks up row `token_id` from embedding matrix `[vocab_size, dim]`.
+    fn embedding_lookup(
+        &self,
+        table: &[f32],
+        vocab_size: usize,
+        dim: usize,
+        token_id: usize,
+        out: &mut [f32],
+    ) -> Result<()>;
+
+    /// Single-step multi-head / grouped-query causal attention over KV cache slices.
+    ///
+    /// - `q`: `[num_heads * head_dim]`
+    /// - `k_cache`: `[seq_len * num_kv_heads * head_dim]`
+    /// - `v_cache`: `[seq_len * num_kv_heads * head_dim]`
+    /// - `out`: `[num_heads * head_dim]`
+    /// - `scores_scratch`: reusable buffer of length `>= seq_len`
+    #[allow(clippy::too_many_arguments)]
+    fn causal_attention_step(
+        &self,
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        seq_len: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scores_scratch: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<()>;
+}
