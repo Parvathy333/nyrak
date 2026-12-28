@@ -1,78 +1,190 @@
-# Nyrak
+<p align="center">
+  <img src="assets/nyrak-banner.svg" alt="Nyrak — Pure-Rust CPU Inference Framework" width="100%" />
+</p>
 
-A **portable, zero-dependency, hardware-aware pure-Rust CPU inference framework** for LLMs and SLMs.
+<p align="center">
+  <strong>A portable, zero-dependency, hardware-aware CPU inference framework for LLMs and SLMs.</strong><br/>
+  Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD · Speculative Decoding · Zero Python, zero PyTorch, zero external crates.
+</p>
 
-Built to run anywhere Rust compiles — from an 8 GB laptop to a high-core workstation — with zero Python, zero PyTorch, zero external crates, and zero API keys.
+<p align="center">
+  <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
+  <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-454.5%20KiB-38bdf8" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-25%20passed-22c55e" />
+  <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA-a855f7" />
+  <img alt="License" src="https://img.shields.io/badge/license-MIT-64748b" />
+</p>
 
-## What Makes Nyrak Different
+---
 
-- **0 external crates, single ~450 KiB binary** — every tensor op, quantizer, parser, tokenizer, thread pool, and sampler is clean pure Rust `std`.
-- **Auto-adapting model registry** (`src/registry.rs`) — reads `general.architecture` from GGUF metadata and automatically selects the right architecture runner (`llama`, `mistral`, `tinyllama`, `smollm`, `qwen2`, `qwen3`, `gpt2`, `gpt`), metadata prefix, RoPE convention (`interleaved` / `neox`), and native weight precision (`F32` / `Q8_0` / `Q4_0`).
-- **Preflight `nyrak doctor`** (`src/doctor.rs`) — checks host RAM (Windows `GlobalMemoryStatusEx` / Linux `/proc/meminfo`) and CPU threads against the model's exact weight + KV-cache footprint and prints a `FITS_COMFORTABLY` / `TIGHT_FIT` / `TOO_LARGE_FOR_RAM` verdict **before** you allocate gigabytes of memory.
-- **Built-in `nyrak autotune`** — probes thread counts on the actual host CPU (important on modern hybrid P/E-core processors) and recommends the fastest thread setting.
-- **First-class `--json` telemetry** — `nyrak doctor --json` and `nyrak run --json` emit machine-readable JSON for eval harnesses, CI pipelines, dashboards, and embedding into other tools.
-- **Direct quantized RAM storage** — keeps `Q8_0` (~3.56× smaller) and `Q4_0` (~6.40× smaller) blocks compressed directly in memory with zero full-matrix FP32 expansion.
+## Why Nyrak?
+
+Most inference engines either pull in giant dependency trees or crash with out-of-memory errors when you point them at a model that doesn't fit your machine. **Nyrak** is designed as a tiny, self-contained **library + CLI framework** that adapts automatically to both the **model** and the **host hardware** — from an 8 GB laptop to a high-core workstation.
+
+> **0 external crates · 454.5 KiB release binary · GGUF v2/v3 · Direct `Q8_0` & `Q4_0` execution · Exact greedy speculative decoding**
+
+---
+
+## Key Features
+
+- **Runtime-Detected `AVX2 + FMA` SIMD Kernels** — 8-wide vectorized dot products for `FP32`, `Q8_0`, and `Q4_0` (unpacking INT8 and 4-bit nibbles directly inside 256-bit registers) with automatic safe scalar fallback on ARM / older x86 / WASM CPUs.
+- **Direct Quantized RAM Storage & Wide GGUF Support** — safe GGUF v2/v3 parser with strict magic, alignment, overflow, and bounds validation. Keeps **`Q8_0`** (3.56× smaller) and **`Q4_0`** (6.40× smaller) compressed in RAM, and decodes **`F32`**, IEEE **`F16`**, **`Q5_0`**, **`Q5_1`**, **`Q4_K`**, and **`Q6_K`** tensors.
+- **Auto-Adapting Multi-Architecture Registry** — `load_model_auto()` reads `general.architecture` from GGUF metadata and dispatches cleanly with zero manual flags:
+  - **`LlamaModel`**: `llama`, `mistral`, `tinyllama`, `smollm`, `qwen2`, `qwen3` (RMSNorm, SwiGLU, GQA, KV cache, auto-selected `interleaved` or `neox` RoPE).
+  - **`GptModel`**: `gpt2`, `gpt` (LayerNorm with weight + bias, learned positional embeddings, combined QKV, exact `erf`-based GELU, KV cache).
+- **Exact Greedy Speculative Decoding** — draft model proposes `gamma` tokens ahead; target model verifies each prefix, resyncs KV caches on mismatch, guarantees **token-for-token identical** output to target-only decoding, and reports acceptance rate + timing.
+- **Preflight `nyrak doctor`** — checks host RAM (Windows `GlobalMemoryStatusEx` / Linux `/proc/meminfo`) and logical threads against the model's exact weight + KV-cache footprint and prints `FITS_COMFORTABLY` / `TIGHT_FIT` / `TOO_LARGE_FOR_RAM` **before** allocation.
+- **Built-in `nyrak autotune` & Persistent Thread Pool** — probes thread counts directly on the host CPU (catching hybrid P/E-core slowdowns) and ships a zero-dependency reusable `ThreadPool`.
+- **First-Class `--json` Telemetry** — structured machine-readable JSON on `doctor`, `run`, and `speculate` for eval harnesses, CI pipelines, dashboards, and tool embedding.
+- **Pure-Rust BPE Tokenizer & Sampler** — score-based BPE from `tokenizer.ggml.*` metadata (`▁` spacing + `<0xXX>` byte fallback) + greedy, `temperature`, `top-k`, and `top-p` with deterministic xorshift64 PRNG.
+
+---
+
+## Benchmarks
+
+Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-only**, release build with zero external crates):
+
+### Scalar → `AVX2 + FMA` Kernel Speedup (`1024 × 1024`, 40 iters)
+
+| Kernel | Weight Size | Before (Scalar) | After (`AVX2+FMA`) | Speedup |
+| :--- | :--- | :--- | :--- | :--- |
+| **`FP32` (1T)** | `4.00 MiB` | `0.371 ms` (`5.66 GFLOP/s`) | **`0.200 ms` (`10.51 GFLOP/s`)** | **1.86× faster** |
+| **`Q8_0` (1T)** | `1.12 MiB` (3.56× smaller) | `1.951 ms` (`1.08 GFLOP/s`) | **`0.210 ms` (`10.00 GFLOP/s`)** | **9.29× faster** |
+| **`Q4_0` (1T)** | `0.62 MiB` (6.40× smaller) | `1.325 ms` (`1.58 GFLOP/s`) | **`0.241 ms` (`8.70 GFLOP/s`)** | **5.50× faster** |
+
+### End-to-End Real Model Inference (`stories15M`, 60 tokens, greedy)
+
+| Model | Weights in RAM | Before (Scalar) | After (`AVX2+FMA`) | Speedup |
+| :--- | :--- | :--- | :--- | :--- |
+| **`stories15M-q8_0.gguf`** | `26.20 MiB` | `85.39 tok/s` (`0.70 s`) | **`203.86 tok/s` (`0.29 s`)** | **2.39× faster** |
+| **`stories15M-q4_0.gguf`** | `18.95 MiB` | `36.02 tok/s` (`1.67 s`) | **`228.14 tok/s` (`0.26 s`)** | **6.33× faster** |
+
+### Speculative Decoding Verification (`stories15M-q4_0` → `stories15M-q8_0`, `gamma = 4`)
+- **Accepted drafts:** `45 / 62` (**`72.6%`**)
+- **Output:** Token-for-token identical to running the target model alone with greedy decoding.
+
+---
 
 ## Architecture
 
-```text
-src/
-├── error.rs          # Unified NyrakError type
-├── tensor.rs         # Checked contiguous Tensor / TensorView / TensorViewMut
-├── quant.rs          # Q8_0 and Q4_0 block quantization + direct matvec kernels
-├── model.rs          # Architecture, ModelConfig, and Model trait
-├── backend/
-│   ├── mod.rs        # Backend trait
-│   ├── cpu.rs        # Safe pure-Rust CPU math kernels (FP32, Q8_0, Q4_0, RoPE, GQA)
-│   └── pool.rs       # Persistent zero-dependency worker thread pool
-├── gguf.rs           # Safe GGUF v2/v3 parser (F32 / F16 / Q8_0 / Q4_0 import)
-├── tokenizer.rs      # Score-based BPE tokenizer (GGUF metadata + byte fallback)
-├── sampler.rs        # Greedy, temperature, top-k, top-p with deterministic PRNG
-├── llama.rs          # Llama-family decoder runtime + KV cache + interleaved/NeoX RoPE
-├── gpt.rs            # GPT-family decoder runtime + LayerNorm + learned pos + exact GELU
-├── registry.rs       # Auto-adapting GGUF architecture dispatcher
-├── generate.rs       # Reusable streaming token generation loop + metrics
-├── doctor.rs         # Host hardware detection + preflight RAM/fit analyzer + JSON
-└── main.rs           # CLI: info · inspect · doctor · run · chat · autotune · bench
+```mermaid
+flowchart LR
+    F["GGUF v2/v3 File<br/>(F32 · F16 · Q8_0 · Q4_0 · Q4_K · Q6_K)"] --> G["Safe GGUF Loader<br/>src/gguf.rs"]
+    G --> D["Preflight Doctor<br/>RAM + KV Cache Check"]
+    G --> R["Auto-Adapting Registry<br/>src/registry.rs"]
+    G --> T["BPE Tokenizer<br/>src/tokenizer.rs"]
+    R --> L["LlamaModel<br/>RMSNorm · SwiGLU · RoPE · GQA"]
+    R --> P["GptModel<br/>LayerNorm · Learned Pos · Exact GELU"]
+    L --> B["Backend Trait<br/>AVX2+FMA SIMD / Scalar Fallback"]
+    P --> B
+    B --> S["Sampler / Speculative Engine<br/>src/sampler.rs · src/speculate.rs"]
+    S --> O["Streaming CLI · REPL · --json Telemetry"]
 ```
 
-## CLI Usage
+---
 
+## Quick Start
+
+### Build & Test
 ```powershell
+git clone https://github.com/Parvathy333/nyrak.git
+cd nyrak
 cargo test --offline
 cargo build --release --offline
+```
 
-# Capabilities & host hardware
+### CLI Commands
+```powershell
+# Runtime capabilities & host hardware snapshot
 .\target\release\nyrak.exe info
 
 # Inspect & preflight any GGUF model before loading
-.\target\release\nyrak.exe inspect .\models\stories15M-q8_0.gguf
-.\target\release\nyrak.exe doctor  .\models\stories15M-q8_0.gguf
-.\target\release\nyrak.exe doctor  .\models\stories15M-q8_0.gguf --json
+.\target\release\nyrak.exe inspect path\to\model.gguf
+.\target\release\nyrak.exe doctor  path\to\model.gguf
+.\target\release\nyrak.exe doctor  path\to\model.gguf --json
 
-# Run one-shot or JSON-telemetry inference
-.\target\release\nyrak.exe run .\models\stories15M-q8_0.gguf -p "Once upon a time" -n 60 --temp 0.0
-.\target\release\nyrak.exe run .\models\stories15M-q4_0.gguf -p "Once upon a time" -n 60 --json
+# One-shot streaming generation (auto-detects architecture, RoPE & quant)
+.\target\release\nyrak.exe run path\to\model.gguf -p "Once upon a time" -n 60 --temp 0.0
+.\target\release\nyrak.exe run path\to\model.gguf -p "Once upon a time" -n 60 --json
 
-# Interactive REPL (loads model once)
-.\target\release\nyrak.exe chat .\models\stories15M-q8_0.gguf -n 80 --temp 0.7
+# Interactive REPL (loads the model once)
+.\target\release\nyrak.exe chat path\to\model.gguf -n 80 --temp 0.7
 
-# Host CPU tuning & micro-benchmarks
+# Exact greedy speculative decoding (draft + target sharing the same tokenizer)
+.\target\release\nyrak.exe speculate path\to\draft.gguf path\to\target.gguf -p "Once upon a time" -n 60 --gamma 4 --json
+
+# Host CPU thread autotuning & micro-benchmarks
 .\target\release\nyrak.exe autotune
 .\target\release\nyrak.exe bench
 ```
 
-## Embedding as a Rust Library
-
+### Embed as a Rust Library
 ```rust
-use nyrak::{load_model_auto, generate_tokens, CpuBackend, GgufFile, Sampler, SamplerConfig, Tokenizer};
+use nyrak::{
+    generate_tokens, load_model_auto, CpuBackend, GgufFile, Sampler, SamplerConfig, Tokenizer,
+};
 
 let gguf = GgufFile::load("model.gguf")?;
 let tokenizer = Tokenizer::from_gguf(&gguf)?;
 let mut model = load_model_auto(&gguf, CpuBackend::single_threaded(), None)?;
 let mut sampler = Sampler::new(SamplerConfig::default());
+
 let prompt = tokenizer.encode("Once upon a time", tokenizer.bos_id.is_some());
-let (tokens, stats) = generate_tokens(&mut model, &mut sampler, &prompt, 64, tokenizer.eos_id, |t| {
-    print!("{}", tokenizer.decode_token(t));
-})?;
+let (_tokens, stats) =
+    generate_tokens(&mut model, &mut sampler, &prompt, 64, tokenizer.eos_id, |t| {
+        print!("{}", tokenizer.decode_token(t));
+    })?;
+println!("\n{:.2} tok/s", stats.tokens_per_sec());
 ```
+
+---
+
+## Project Structure
+
+```text
+assets/
+└── nyrak-banner.svg          # Hero banner
+src/
+├── error.rs                  # Unified NyrakError type
+├── tensor.rs                 # Checked contiguous Tensor / TensorView / TensorViewMut
+├── quant.rs                  # Q8_0 & Q4_0 block quantization + direct matvec kernels
+├── model.rs                  # Architecture, ModelConfig & Model trait
+├── backend/
+│   ├── mod.rs                # Backend trait
+│   ├── cpu.rs                # Safe CPU math kernels (norm, activations, RoPE, GQA attention)
+│   ├── simd.rs               # Runtime AVX2+FMA kernels (FP32, Q8_0, Q4_0) + scalar fallback
+│   └── pool.rs               # Persistent zero-dependency worker thread pool
+├── gguf.rs                   # Safe GGUF v2/v3 parser (F32/F16/Q8_0/Q4_0/Q5_0/Q5_1/Q4_K/Q6_K)
+├── tokenizer.rs              # Score-based BPE tokenizer (GGUF metadata + byte fallback)
+├── sampler.rs                # Greedy, temperature, top-k, top-p + xorshift64 PRNG
+├── llama.rs                  # Llama-family runtime + KV cache + interleaved/NeoX RoPE
+├── gpt.rs                    # GPT-family runtime + LayerNorm + learned pos + exact GELU
+├── registry.rs               # Auto-adapting GGUF architecture dispatcher
+├── generate.rs               # Reusable streaming generation loop + stats
+├── speculate.rs              # Exact greedy speculative decoding + KV rollback/resync
+├── doctor.rs                 # Host RAM/CPU detection + preflight fit report + JSON
+├── lib.rs                    # Public library API
+└── main.rs                   # CLI: info · inspect · doctor · run · speculate · chat · autotune · bench
+tests/
+├── core_tests.rs             # Math kernels & shape validation (10 tests)
+├── gguf_tests.rs             # GGUF v2/v3 parsing & safety checks (3 tests)
+├── e2e_tests.rs              # Tokenizer, sampler, Llama & GGUF end-to-end (4 tests)
+├── framework_tests.rs        # Q4_0, GptModel & auto-dispatch registry (3 tests)
+├── doctor_pool_tests.rs      # Preflight doctor, JSON & thread pool (3 tests)
+└── speculate_tests.rs        # SIMD equivalence & exact speculative decoding (2 tests)
+```
+
+---
+
+## Current Scope & Future Directions
+
+- **CPU-only today** (no CUDA / Vulkan / GPU backend yet).
+- **Direct quantized runtime storage** currently covers `Q8_0` and `Q4_0`; `Q4_K`, `Q6_K`, `Q5_0`, and `Q5_1` decode cleanly to FP32 on load.
+- Planned next explorations: direct `Q4_K` SIMD kernels, wiring the persistent `ThreadPool` for high-core workstation scaling, and additional GGUF architectures.
+
+---
+
+<p align="center">
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>454.5 KiB</strong> · <strong>25/25 tests passing</strong>
+</p>
