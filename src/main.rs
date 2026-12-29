@@ -63,8 +63,8 @@ fn run_doctor(args: &[String]) {
         std::process::exit(1);
     };
     let as_json = args.iter().any(|a| a == "--json");
-    let gguf = GgufFile::load(path).unwrap_or_else(|err| {
-        eprintln!("failed to load GGUF '{path}': {err}");
+    let gguf = GgufFile::load_header(path).unwrap_or_else(|err| {
+        eprintln!("failed to load GGUF header '{path}': {err}");
         std::process::exit(1);
     });
     let host = HostInfo::detect();
@@ -151,7 +151,7 @@ fn run_autotune() {
 }
 
 fn run_inspect(path: &str) {
-    match GgufFile::load(path) {
+    match GgufFile::load_header(path) {
         Ok(file) => {
             println!("File:         {path}");
             println!("GGUF version: {}", file.version);

@@ -28,4 +28,4 @@ pub use registry::{load_model_auto, LoadedModel};
 pub use sampler::{Sampler, SamplerConfig};
 pub use speculate::{generate_speculative, SpeculateStats};
 pub use tensor::{Tensor, TensorView, TensorViewMut};
-pub use tokenizer::Tokenizer;
+pub use tokenizer::{Tokenizer, TokenizerProfile};

@@ -53,17 +53,22 @@ where
         ));
     }
 
-    // Prefill prompt tokens (keeping within context_len).
-    let prefill_count = prompt_tokens.len().min(context_len);
-    for (pos, &tok) in prompt_tokens[..prefill_count].iter().enumerate() {
+    if prompt_tokens.len() > context_len {
+        return Err(crate::error::NyrakError::OutOfBounds {
+            context: "generate_tokens (prompt exceeds context_len)",
+            index: prompt_tokens.len(),
+            len: context_len,
+        });
+    }
+
+    // Prefill prompt tokens.
+    let prefill_count = prompt_tokens.len();
+    for (pos, &tok) in prompt_tokens.iter().enumerate() {
         model.forward_token(tok, pos, &mut logits)?;
     }
 
     let mut pos = prefill_count;
-    for _ in 0..max_new_tokens {
-        if pos >= context_len {
-            break;
-        }
+    for step in 0..max_new_tokens {
         let next_tok = sampler.sample(&logits)?;
         if eos_id == Some(next_tok) {
             break;
@@ -71,6 +76,10 @@ where
         generated.push(next_tok);
         on_token(next_tok);
 
+        // Skip the unused trailing forward pass after the final requested token or context limit.
+        if step + 1 >= max_new_tokens || pos >= context_len {
+            break;
+        }
         model.forward_token(next_tok, pos, &mut logits)?;
         pos += 1;
     }

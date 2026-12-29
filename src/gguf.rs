@@ -202,6 +202,87 @@ impl GgufFile {
         Self::from_bytes(bytes)
     }
 
+    /// Reads ONLY the GGUF header, metadata, and tensor table without loading tensor payloads.
+    ///
+    /// Used by `nyrak doctor` and `nyrak inspect` so multi-GB models are checked using KB of RAM.
+    pub fn load_header<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len() as usize;
+        // Read up to 16 MiB initially (covers virtually all GGUF metadata headers).
+        let read_cap = file_len.min(16 * 1024 * 1024);
+        let mut bytes = vec![0u8; read_cap];
+        let mut reader = file;
+        let mut filled = 0usize;
+        while filled < read_cap {
+            let n = reader.read(&mut bytes[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        bytes.truncate(filled);
+
+        let mut cur = Cursor::new(&bytes);
+        let magic = cur.read_bytes(4)?;
+        if magic != GGUF_MAGIC {
+            return Err(NyrakError::InvalidData {
+                context: "GgufFile::load_header",
+                message: format!("invalid magic bytes: {magic:?}"),
+            });
+        }
+        let version = cur.read_u32()?;
+        if version != 2 && version != 3 {
+            return Err(NyrakError::Unsupported(
+                "only GGUF format versions 2 and 3 are supported",
+            ));
+        }
+        let tensor_count = cur.read_u64()? as usize;
+        let kv_count = cur.read_u64()? as usize;
+
+        let mut metadata = HashMap::with_capacity(kv_count);
+        for _ in 0..kv_count {
+            let key = cur.read_string()?;
+            let val_type = cur.read_u32()?;
+            let val = read_value(&mut cur, val_type)?;
+            metadata.insert(key, val);
+        }
+
+        let mut tensors = Vec::with_capacity(tensor_count);
+        for _ in 0..tensor_count {
+            let name = cur.read_string()?;
+            let n_dims = cur.read_u32()? as usize;
+            let mut dims = Vec::with_capacity(n_dims);
+            for _ in 0..n_dims {
+                dims.push(cur.read_u64()?);
+            }
+            let dtype = GgmlType::from_u32(cur.read_u32()?);
+            let offset = cur.read_u64()?;
+            tensors.push(GgufTensorInfo {
+                name,
+                dims,
+                dtype,
+                offset,
+            });
+        }
+
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .filter(|&a| a > 0 && a.is_power_of_two())
+            .unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+        let data_offset = align_up(cur.pos, alignment)?;
+
+        Ok(Self {
+            version,
+            alignment,
+            metadata,
+            tensors,
+            data_offset,
+            bytes: Vec::new(),
+        })
+    }
+
     /// Parses a GGUF v2/v3 payload from an in-memory byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let mut cur = Cursor::new(&bytes);

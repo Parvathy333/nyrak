@@ -65,7 +65,13 @@ pub fn load_model_auto<B: Backend>(
     backend: B,
     rope_override: Option<RopeMode>,
 ) -> Result<LoadedModel<B>> {
-    let arch = gguf.architecture().unwrap_or("llama").to_ascii_lowercase();
+    let arch = gguf
+        .architecture()
+        .ok_or_else(|| NyrakError::InvalidData {
+            context: "load_model_auto",
+            message: "missing required 'general.architecture' metadata in GGUF".to_string(),
+        })?
+        .to_ascii_lowercase();
     match arch.as_str() {
         "llama" | "mistral" | "tinyllama" | "smollm" | "qwen2" | "qwen3" => {
             let mut model = LlamaModel::from_gguf_with_prefix(gguf, &arch, backend)?;

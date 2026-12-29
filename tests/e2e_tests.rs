@@ -235,3 +235,53 @@ fn loads_synthetic_llama_gguf_and_generates_end_to_end() {
     let text = tok.decode(&gen);
     assert!(!text.is_empty());
 }
+
+#[test]
+fn gpt2_byte_level_bpe_respects_merge_ranks_and_utf8() {
+    let vocab = vec![
+        "h".to_string(),
+        "e".to_string(),
+        "l".to_string(),
+        "o".to_string(),
+        "\u{0120}".to_string(), // GPT-2 space marker (byte 0x20)
+        "he".to_string(),
+        "ll".to_string(),
+        "llo".to_string(),
+        "hello".to_string(),
+        "\u{0120}h".to_string(),
+        "\u{0120}he".to_string(),
+    ];
+    let merges = vec![
+        "h e".to_string(),
+        "l l".to_string(),
+        "ll o".to_string(),
+        "he llo".to_string(),
+        "\u{0120} h".to_string(),
+        "\u{0120}h e".to_string(),
+    ];
+    let tok = Tokenizer::new_gpt2(vocab, merges, None, None).unwrap();
+    assert_eq!(tok.profile(), nyrak::TokenizerProfile::Gpt2ByteLevel);
+
+    let ids = tok.encode("hello", false);
+    assert_eq!(ids, vec![8]); // "hello" merged via rank order
+    assert_eq!(tok.decode(&ids), "hello");
+
+    let ids_sp = tok.encode(" he", false);
+    // "h e" (rank 0) has higher priority than "Ġ h" (rank 4), so " he" -> ["Ġ", "he"].
+    assert_eq!(ids_sp, vec![4, 5]);
+    assert_eq!(tok.decode(&ids_sp), " he");
+}
+
+#[test]
+fn registry_rejects_missing_architecture_metadata() {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    let gguf = GgufFile::from_bytes(buf).unwrap();
+    assert!(nyrak::load_model_auto(&gguf, CpuBackend::single_threaded(), None).is_err());
+}

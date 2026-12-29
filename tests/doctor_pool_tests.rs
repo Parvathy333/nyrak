@@ -16,11 +16,28 @@ fn persistent_thread_pool_executes_all_tasks() {
         }) as Box<dyn FnOnce() + Send + 'static>
     });
 
-    pool.execute_batch(tasks);
+    pool.execute_batch(tasks).unwrap();
     let mut got = results.lock().unwrap().clone();
     got.sort_unstable();
     let expected: Vec<usize> = (0..16).map(|i| i * 2).collect();
     assert_eq!(got, expected);
+
+    // Verify panic safety: a panicking task must return Err instead of deadlocking.
+    let panic_res = pool.execute_batch(vec![Box::new(|| {
+        if true {
+            panic!("intentional worker test panic");
+        }
+    }) as Box<dyn FnOnce() + Send + 'static>]);
+    assert!(panic_res.is_err());
+
+    // Pool must remain usable after a task panic.
+    let ok_flag = Arc::new(Mutex::new(false));
+    let flag_clone = Arc::clone(&ok_flag);
+    pool.execute_batch(vec![Box::new(move || {
+        *flag_clone.lock().unwrap() = true;
+    }) as Box<dyn FnOnce() + Send + 'static>])
+    .unwrap();
+    assert!(*ok_flag.lock().unwrap());
 }
 
 #[test]

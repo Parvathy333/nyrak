@@ -6,7 +6,13 @@
 /// On all other CPUs (ARM, older x86, WASM), automatically falls back to safe 4-way unrolled scalar.
 #[inline]
 pub fn dot_f32_fast(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "dot_f32_fast: slice length mismatch ({} != {})",
+        a.len(),
+        b.len()
+    );
 
     #[cfg(target_arch = "x86_64")]
     {
