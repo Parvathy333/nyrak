@@ -360,7 +360,20 @@
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
+    justify-content: space-between;
     gap: 10px;
+  }
+  .control-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .control-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
   }
   .field {
     display: flex;
@@ -370,11 +383,19 @@
   .field label {
     font-size: 11.5px;
     color: var(--muted);
+    white-space: nowrap;
   }
   .field input[type="number"] {
-    width: 86px;
+    width: 72px;
     font-family: var(--mono);
     font-size: 12.5px;
+  }
+  .kv-v {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    text-align: right;
+    white-space: nowrap;
   }
   .spacer { flex: 1; }
 
@@ -539,26 +560,29 @@
         <div class="composer">
           <textarea id="prompt" placeholder="Write a starting prompt…">Once upon a time</textarea>
           <div class="controls-row">
-            <div class="field">
-              <label for="maxTokens">Max tokens</label>
-              <input id="maxTokens" type="number" min="1" max="512" value="64" />
+            <div class="control-fields">
+              <div class="field">
+                <label for="maxTokens">Max tokens</label>
+                <input id="maxTokens" type="number" min="1" max="512" value="64" />
+              </div>
+              <div class="field">
+                <label for="temperature">Temp</label>
+                <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
+              </div>
+              <div class="field">
+                <label for="threads">Threads</label>
+                <input id="threads" type="number" min="1" max="32" value="1" />
+              </div>
+              <div class="field">
+                <label for="seed">Seed</label>
+                <input id="seed" type="number" min="1" value="42" />
+              </div>
             </div>
-            <div class="field">
-              <label for="temperature">Temp (0 = exact)</label>
-              <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
+            <div class="control-actions">
+              <button class="btn" id="clearBtn" type="button">Clear</button>
+              <button class="btn hidden" id="stopBtn" type="button">Stop</button>
+              <button class="btn primary" id="genBtn" type="button">Run</button>
             </div>
-            <div class="field">
-              <label for="threads">Threads</label>
-              <input id="threads" type="number" min="1" max="32" value="1" />
-            </div>
-            <div class="field">
-              <label for="seed">Seed</label>
-              <input id="seed" type="number" min="1" value="42" />
-            </div>
-            <div class="spacer"></div>
-            <button class="btn" id="clearBtn" type="button">Clear</button>
-            <button class="btn hidden" id="stopBtn" type="button">Stop</button>
-            <button class="btn primary" id="genBtn" type="button">Run</button>
           </div>
         </div>
       </div>
@@ -610,6 +634,7 @@
         <ul class="rec-list" id="docRecs"></ul>
         <details class="json-toggle">
           <summary>Show raw JSON</summary>
+          <div style="margin-top:8px"><button class="btn sm" id="copyJsonBtn" type="button">Copy JSON</button></div>
           <pre class="json-pre" id="docJson">{}</pre>
         </details>
       </div>
@@ -946,6 +971,18 @@
     await loadModels();
   });
   $('refreshBtn').addEventListener('click', loadModels);
+  $('copyJsonBtn').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('docJson').textContent);
+      $('copyJsonBtn').textContent = 'Copied';
+      setTimeout(() => { $('copyJsonBtn').textContent = 'Copy JSON'; }, 1200);
+    } catch {}
+  });
+  $('prompt').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !$('genBtn').disabled) {
+      $('genBtn').click();
+    }
+  });
 
   (async () => {
     await loadHardware();

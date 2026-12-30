@@ -10,7 +10,8 @@
 <p align="center">
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-802.0%20KiB-38bdf8" />
+  <img alt="Version" src="https://img.shields.io/badge/release-v0.2.0-b34720" />
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-~800%20KiB%20(with%20UI)-38bdf8" />
   <img alt="Tests" src="https://img.shields.io/badge/tests-36%20passed-22c55e" />
   <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA%20int8-a855f7" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-64748b" />
@@ -87,12 +88,19 @@ flowchart LR
 
 ## Quick Start
 
-### Build & Test
+### Option 1 — Download Prebuilt Binary (No Rust Required)
+Download `nyrak-windows-x86_64.exe` from the [Releases](https://github.com/Parvathy333/nyrak/releases) page, drop any compatible `.gguf` model into a `models` folder next to it, and run:
+```powershell
+.\nyrak-windows-x86_64.exe ui --port 8787 --models .\models
+```
+Then open **http://127.0.0.1:8787/** in your browser.
+
+### Option 2 — Build & Test from Source
 ```powershell
 git clone https://github.com/Parvathy333/nyrak.git
 cd nyrak
-cargo test --offline
-cargo build --release --offline
+cargo test --locked --offline
+cargo build --release --locked --offline
 ```
 
 ### CLI Commands
@@ -150,33 +158,38 @@ println!("\n{:.2} tok/s", stats.tokens_per_sec());
 assets/
 └── nyrak-banner.svg          # Hero banner
 src/
+├── adapt.rs                  # Hardware profile detection, simulation & adaptation planner
 ├── error.rs                  # Unified NyrakError type
 ├── tensor.rs                 # Checked contiguous Tensor / TensorView / TensorViewMut
-├── quant.rs                  # Q8_0 & Q4_0 block quantization + direct matvec kernels
+├── quant.rs                  # Q8_0, Q4_0, Q4_K & Q6_K quantized matrices + tiled matvec
 ├── model.rs                  # Architecture, ModelConfig & Model trait
 ├── backend/
 │   ├── mod.rs                # Backend trait
-│   ├── cpu.rs                # Safe CPU math kernels (norm, activations, RoPE, GQA attention)
-│   ├── simd.rs               # Runtime AVX2+FMA kernels (FP32, Q8_0, Q4_0) + scalar fallback
-│   └── pool.rs               # Persistent zero-dependency worker thread pool
-├── gguf.rs                   # Safe GGUF v2/v3 parser (F32/F16/Q8_0/Q4_0/Q5_0/Q5_1/Q4_K/Q6_K)
-├── tokenizer.rs              # Score-based BPE tokenizer (GGUF metadata + byte fallback)
-├── sampler.rs                # Greedy, temperature, top-k, top-p + xorshift64 PRNG
+│   ├── cpu.rs                # Safe CPU math kernels (norm, activations, RoPE, GQA, SpinPool)
+│   ├── simd.rs               # Runtime AVX2+FMA int8 maddubs & FP32 kernels + scalar fallback
+│   └── pool.rs               # Lock-free SpinPool + panic-safe ThreadPool
+├── gguf.rs                   # Streaming GGUF v2/v3 parser (F32/F16/Q8_0/Q4_0/Q5_0/Q5_1/Q4_K/Q6_K)
+├── tokenizer.rs              # SentencePiece + GPT-2 ByteLevel BPE tokenizer
+├── sampler.rs                # Greedy, temperature, top-k, top-p + NaN guards + xorshift64 PRNG
 ├── llama.rs                  # Llama-family runtime + KV cache + interleaved/NeoX RoPE
 ├── gpt.rs                    # GPT-family runtime + LayerNorm + learned pos + exact GELU
 ├── registry.rs               # Auto-adapting GGUF architecture dispatcher
-├── generate.rs               # Reusable streaming generation loop + stats
-├── speculate.rs              # Exact greedy speculative decoding + KV rollback/resync
+├── generate.rs               # Streaming generation loop (skips prefill LM head & trailing step)
+├── speculate.rs              # Exact greedy speculative decoding + KV resync
 ├── doctor.rs                 # Host RAM/CPU detection + preflight fit report + JSON
+├── server.rs                 # Loopback-only HTTP/SSE server with model caching & path guards
+├── ui.html                   # Embedded offline web UI (warm-paper light theme)
 ├── lib.rs                    # Public library API
-└── main.rs                   # CLI: info · inspect · doctor · run · speculate · chat · autotune · bench
+└── main.rs                   # CLI: ui · info · inspect · doctor · run · speculate · chat · autotune · bench
 tests/
 ├── core_tests.rs             # Math kernels & shape validation (10 tests)
 ├── gguf_tests.rs             # GGUF v2/v3 parsing & safety checks (3 tests)
-├── e2e_tests.rs              # Tokenizer, sampler, Llama & GGUF end-to-end (4 tests)
+├── e2e_tests.rs              # Tokenizer, GPT-2 BPE, sampler, Llama & registry (6 tests)
 ├── framework_tests.rs        # Q4_0, GptModel & auto-dispatch registry (3 tests)
 ├── doctor_pool_tests.rs      # Preflight doctor, JSON & thread pool (3 tests)
-└── speculate_tests.rs        # SIMD equivalence & exact speculative decoding (2 tests)
+├── speculate_tests.rs        # SIMD equivalence & exact speculative decoding (2 tests)
+├── phase1_perf_tests.rs      # int8 AVX2, Q4_K/Q6_K, SpinPool & safety regressions (6 tests)
+└── studio_tests.rs           # Adaptation scaling, path guard & JSON parser (3 tests)
 ```
 
 ---
