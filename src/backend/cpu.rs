@@ -1,19 +1,38 @@
+use crate::backend::pool::SpinPool;
 use crate::backend::simd::dot_f32_fast;
 use crate::backend::Backend;
 use crate::error::{NyrakError, Result};
-use crate::quant::{self, Q4_0Matrix, Q8_0Matrix};
+use crate::quant::{
+    self, quantize_f32_to_q8_0, Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Block, Q8_0Matrix,
+};
+use std::cell::RefCell;
 
-/// Safe, pure-Rust CPU backend with configurable thread count for matrix-vector kernels.
-#[derive(Debug, Clone)]
+/// Safe, pure-Rust CPU backend using a lock-free persistent `SpinPool` for parallel matvecs.
+#[derive(Clone)]
 pub struct CpuBackend {
     num_threads: usize,
+    pool: Option<SpinPool>,
+    x_q8_scratch: RefCell<Vec<Q8_0Block>>,
+}
+
+impl std::fmt::Debug for CpuBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpuBackend")
+            .field("num_threads", &self.num_threads)
+            .field("has_pool", &self.pool.is_some())
+            .finish()
+    }
 }
 
 impl CpuBackend {
     /// Creates a CPU backend using the requested number of worker threads (minimum 1).
     pub fn new(num_threads: usize) -> Self {
+        let t = num_threads.max(1);
+        let pool = if t > 1 { Some(SpinPool::new(t)) } else { None };
         Self {
-            num_threads: num_threads.max(1),
+            num_threads: t,
+            pool,
+            x_q8_scratch: RefCell::new(Vec::new()),
         }
     }
 
@@ -33,6 +52,39 @@ impl CpuBackend {
     #[inline]
     pub fn num_threads(&self) -> usize {
         self.num_threads
+    }
+
+    /// Dispatches disjoint row slices across the persistent `SpinPool` when beneficial.
+    fn parallel_rows<F>(&self, rows: usize, cols: usize, y: &mut [f32], f: F)
+    where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
+        const MIN_WORK: usize = 128 * 1024;
+        let work = rows.saturating_mul(cols);
+        let Some(pool) = self.pool.as_ref().filter(|_| work >= MIN_WORK && rows >= 8) else {
+            f(0, y);
+            return;
+        };
+
+        let threads = pool.num_threads();
+        let chunk_rows = rows.div_ceil(threads).max(2);
+        // Align chunk_rows to even count for 2-row tiled kernels.
+        let chunk_rows = if chunk_rows % 2 == 1 && chunk_rows > 1 {
+            chunk_rows + 1
+        } else {
+            chunk_rows
+        };
+        let total_chunks = rows.div_ceil(chunk_rows);
+        let y_ptr = y.as_mut_ptr() as usize;
+        let y_len = y.len();
+
+        pool.parallel_for(total_chunks, |chunk_idx| {
+            let start = chunk_idx * chunk_rows;
+            let len = (y_len - start).min(chunk_rows);
+            // SAFETY: each `chunk_idx` owns a strictly disjoint `[start..start+len]` range in `y`.
+            let slice = unsafe { std::slice::from_raw_parts_mut((y_ptr as *mut f32).add(start), len) };
+            f(start, slice);
+        });
     }
 }
 
@@ -87,28 +139,11 @@ impl Backend for CpuBackend {
             });
         }
 
-        // Only spawn scoped worker threads when work is large enough to amortize sync overhead.
-        const PARALLEL_THRESHOLD: usize = 64 * 1024;
-        if self.num_threads <= 1 || expected_w < PARALLEL_THRESHOLD || rows < 4 {
-            for (row_idx, out_val) in y.iter_mut().enumerate() {
-                let row = &w[row_idx * cols..(row_idx + 1) * cols];
+        self.parallel_rows(rows, cols, y, |start_row, y_chunk| {
+            for (local_row, out_val) in y_chunk.iter_mut().enumerate() {
+                let r = start_row + local_row;
+                let row = &w[r * cols..(r + 1) * cols];
                 *out_val = dot_f32(row, x);
-            }
-            return Ok(());
-        }
-
-        let threads = self.num_threads.min(rows);
-        let rows_per_thread = rows.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (chunk_idx, y_chunk) in y.chunks_mut(rows_per_thread).enumerate() {
-                let start_row = chunk_idx * rows_per_thread;
-                let w_slice = &w[start_row * cols..(start_row + y_chunk.len()) * cols];
-                scope.spawn(move || {
-                    for (local_row, out_val) in y_chunk.iter_mut().enumerate() {
-                        let row = &w_slice[local_row * cols..(local_row + 1) * cols];
-                        *out_val = dot_f32(row, x);
-                    }
-                });
             }
         });
 
@@ -116,11 +151,71 @@ impl Backend for CpuBackend {
     }
 
     fn matvec_q8_0(&self, w: &Q8_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()> {
-        quant::matvec_q8_0(w, x, y)
+        if x.len() != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q8_0",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x.len(), y.len()),
+            });
+        }
+        let mut x_q8 = self.x_q8_scratch.borrow_mut();
+        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let x_slice: &[Q8_0Block] = &x_q8;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q8_0_range(w, x_slice, start, y_chunk);
+        });
+        Ok(())
     }
 
     fn matvec_q4_0(&self, w: &Q4_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()> {
-        quant::matvec_q4_0(w, x, y)
+        if x.len() != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q4_0",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x.len(), y.len()),
+            });
+        }
+        let mut x_q8 = self.x_q8_scratch.borrow_mut();
+        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let x_slice: &[Q8_0Block] = &x_q8;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q4_0_range(w, x_slice, start, y_chunk);
+        });
+        Ok(())
+    }
+
+    fn matvec_q4_k(&self, w: &Q4KMatrix, x: &[f32], y: &mut [f32]) -> Result<()> {
+        if x.len() != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q4_k",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x.len(), y.len()),
+            });
+        }
+        let mut x_q8 = self.x_q8_scratch.borrow_mut();
+        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let x_slice: &[Q8_0Block] = &x_q8;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q4_k_range(w, x_slice, start, y_chunk);
+        });
+        Ok(())
+    }
+
+    fn matvec_q6_k(&self, w: &Q6KMatrix, x: &[f32], y: &mut [f32]) -> Result<()> {
+        if x.len() != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q6_k",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x.len(), y.len()),
+            });
+        }
+        let mut x_q8 = self.x_q8_scratch.borrow_mut();
+        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let x_slice: &[Q8_0Block] = &x_q8;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q6_k_range(w, x_slice, start, y_chunk);
+        });
+        Ok(())
     }
 
     fn matmul(

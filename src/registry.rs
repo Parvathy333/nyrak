@@ -51,6 +51,19 @@ impl<B: Backend> Model for LoadedModel<B> {
         }
     }
 
+    fn forward_token_with_logits(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Llama(m) => m.forward_token_with_logits(token_id, pos, compute_logits, out_logits),
+            Self::Gpt(m) => m.forward_token_with_logits(token_id, pos, compute_logits, out_logits),
+        }
+    }
+
     fn reset(&mut self) {
         match self {
             Self::Llama(m) => m.reset(),

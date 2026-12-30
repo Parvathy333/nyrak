@@ -1,5 +1,8 @@
 use crate::error::{NyrakError, Result};
-use crate::quant::{Q4_0Block, Q4_0Matrix, Q8_0Block, Q8_0Matrix, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE};
+use crate::quant::{
+    Q4KBlock, Q4KMatrix, Q4_0Block, Q4_0Matrix, Q6KBlock, Q6KMatrix, Q8_0Block, Q8_0Matrix,
+    Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE,
+};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -643,6 +646,77 @@ impl GgufFile {
             blocks.push(Q4_0Block { scale, qs });
         }
         Q4_0Matrix::from_blocks(rows, cols, blocks)
+    }
+
+    /// Reads a 2D GGML `Q4_K` tensor directly into compact `Q4KMatrix` super-blocks (zero FP32 expansion).
+    pub fn read_tensor_q4_k_matrix(&self, name: &str) -> Result<Q4KMatrix> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_q4_k_matrix",
+                message: format!("tensor '{name}' not found"),
+            })?;
+        if info.dtype != GgmlType::Q4K {
+            return Err(NyrakError::Unsupported("tensor is not Q4_K"));
+        }
+        if info.dims.len() != 2 {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GgufFile::read_tensor_q4_k_matrix",
+                expected: "2D tensor [cols, rows]".to_string(),
+                got: format!("dims {:?}", info.dims),
+            });
+        }
+        let cols = info.dims[0] as usize;
+        let rows = info.dims[1] as usize;
+        let raw = self.tensor_bytes(name)?;
+        let mut blocks = Vec::with_capacity(raw.len() / 144);
+        for chunk in raw.chunks_exact(144) {
+            let d = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+            let mut scales = [0u8; 12];
+            scales.copy_from_slice(&chunk[4..16]);
+            let mut qs = [0u8; 128];
+            qs.copy_from_slice(&chunk[16..144]);
+            blocks.push(Q4KBlock { d, dmin, scales, qs });
+        }
+        Q4KMatrix::from_blocks(rows, cols, blocks)
+    }
+
+    /// Reads a 2D GGML `Q6_K` tensor directly into compact `Q6KMatrix` super-blocks (zero FP32 expansion).
+    pub fn read_tensor_q6_k_matrix(&self, name: &str) -> Result<Q6KMatrix> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_q6_k_matrix",
+                message: format!("tensor '{name}' not found"),
+            })?;
+        if info.dtype != GgmlType::Q6K {
+            return Err(NyrakError::Unsupported("tensor is not Q6_K"));
+        }
+        if info.dims.len() != 2 {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GgufFile::read_tensor_q6_k_matrix",
+                expected: "2D tensor [cols, rows]".to_string(),
+                got: format!("dims {:?}", info.dims),
+            });
+        }
+        let cols = info.dims[0] as usize;
+        let rows = info.dims[1] as usize;
+        let raw = self.tensor_bytes(name)?;
+        let mut blocks = Vec::with_capacity(raw.len() / 210);
+        for chunk in raw.chunks_exact(210) {
+            let mut ql = [0u8; 128];
+            ql.copy_from_slice(&chunk[0..128]);
+            let mut qh = [0u8; 64];
+            qh.copy_from_slice(&chunk[128..192]);
+            let mut scales = [0i8; 16];
+            for (i, &b) in chunk[192..208].iter().enumerate() {
+                scales[i] = b as i8;
+            }
+            let d = f16_to_f32(u16::from_le_bytes([chunk[208], chunk[209]]));
+            blocks.push(Q6KBlock { ql, qh, scales, d });
+        }
+        Q6KMatrix::from_blocks(rows, cols, blocks)
     }
 
     /// Convenience helper for `general.architecture`.

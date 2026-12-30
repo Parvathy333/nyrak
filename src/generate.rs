@@ -61,10 +61,11 @@ where
         });
     }
 
-    // Prefill prompt tokens.
+    // Prefill prompt tokens — skip final norm & LM-head matvec except on the last prompt token.
     let prefill_count = prompt_tokens.len();
     for (pos, &tok) in prompt_tokens.iter().enumerate() {
-        model.forward_token(tok, pos, &mut logits)?;
+        let need_logits = pos + 1 == prefill_count;
+        model.forward_token_with_logits(tok, pos, need_logits, &mut logits)?;
     }
 
     let mut pos = prefill_count;

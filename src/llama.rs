@@ -2,7 +2,7 @@ use crate::backend::Backend;
 use crate::error::{NyrakError, Result};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::{Architecture, Model, ModelConfig};
-use crate::quant::{Q4_0Matrix, Q8_0Matrix};
+use crate::quant::{Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Matrix};
 
 /// RoPE element pairing convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +24,8 @@ pub enum WeightMatrix {
     },
     Q8_0(Q8_0Matrix),
     Q4_0(Q4_0Matrix),
+    Q4K(Q4KMatrix),
+    Q6K(Q6KMatrix),
 }
 
 impl WeightMatrix {
@@ -36,6 +38,8 @@ impl WeightMatrix {
             Self::F32 { rows, .. } => *rows,
             Self::Q8_0(m) => m.rows(),
             Self::Q4_0(m) => m.rows(),
+            Self::Q4K(m) => m.rows(),
+            Self::Q6K(m) => m.rows(),
         }
     }
 
@@ -44,6 +48,8 @@ impl WeightMatrix {
             Self::F32 { cols, .. } => *cols,
             Self::Q8_0(m) => m.cols(),
             Self::Q4_0(m) => m.cols(),
+            Self::Q4K(m) => m.cols(),
+            Self::Q6K(m) => m.cols(),
         }
     }
 
@@ -53,6 +59,8 @@ impl WeightMatrix {
             Self::F32 { data, .. } => data.len() * std::mem::size_of::<f32>(),
             Self::Q8_0(m) => m.byte_size(),
             Self::Q4_0(m) => m.byte_size(),
+            Self::Q4K(m) => m.byte_size(),
+            Self::Q6K(m) => m.byte_size(),
         }
     }
 
@@ -62,6 +70,8 @@ impl WeightMatrix {
             Self::F32 { data, rows, cols } => backend.matvec(data, *rows, *cols, x, y),
             Self::Q8_0(m) => backend.matvec_q8_0(m, x, y),
             Self::Q4_0(m) => backend.matvec_q4_0(m, x, y),
+            Self::Q4K(m) => backend.matvec_q4_k(m, x, y),
+            Self::Q6K(m) => backend.matvec_q6_k(m, x, y),
         }
     }
 
@@ -71,6 +81,8 @@ impl WeightMatrix {
             Self::F32 { data, rows, cols } => backend.embedding_lookup(data, *rows, *cols, token_id, out),
             Self::Q8_0(m) => m.dequantize_row(token_id, out),
             Self::Q4_0(m) => m.dequantize_row(token_id, out),
+            Self::Q4K(m) => m.dequantize_row(token_id, out),
+            Self::Q6K(m) => m.dequantize_row(token_id, out),
         }
     }
 }
@@ -178,6 +190,12 @@ pub(crate) fn load_matrix_from_gguf(gguf: &GgufFile, name: &str, rows: usize, co
     }
     if info.dtype == GgmlType::Q4_0 && cols % 32 == 0 {
         return Ok(WeightMatrix::Q4_0(gguf.read_tensor_q4_0_matrix(name)?));
+    }
+    if info.dtype == GgmlType::Q4K && cols % 256 == 0 {
+        return Ok(WeightMatrix::Q4K(gguf.read_tensor_q4_k_matrix(name)?));
+    }
+    if info.dtype == GgmlType::Q6K && cols % 256 == 0 {
+        return Ok(WeightMatrix::Q6K(gguf.read_tensor_q6_k_matrix(name)?));
     }
     let data = gguf.read_tensor_as_f32(name)?;
     Ok(WeightMatrix::from_f32(data, rows, cols))
@@ -389,6 +407,16 @@ impl<B: Backend> Model for LlamaModel<B> {
     }
 
     fn forward_token(&mut self, token_id: usize, pos: usize, out_logits: &mut [f32]) -> Result<()> {
+        self.forward_token_with_logits(token_id, pos, true, out_logits)
+    }
+
+    fn forward_token_with_logits(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
         if pos >= self.config.context_len {
             return Err(NyrakError::OutOfBounds {
                 context: "LlamaModel::forward_token",
@@ -396,7 +424,7 @@ impl<B: Backend> Model for LlamaModel<B> {
                 len: self.config.context_len,
             });
         }
-        if out_logits.len() != self.config.vocab_size {
+        if compute_logits && out_logits.len() != self.config.vocab_size {
             return Err(NyrakError::ShapeMismatch {
                 context: "LlamaModel::forward_token",
                 expected: format!("out_logits len {}", self.config.vocab_size),
@@ -478,6 +506,10 @@ impl<B: Backend> Model for LlamaModel<B> {
             for i in 0..dim {
                 self.state.x[i] += self.state.xb2[i];
             }
+        }
+
+        if !compute_logits {
+            return Ok(());
         }
 
         self.backend.rmsnorm(

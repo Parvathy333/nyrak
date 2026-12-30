@@ -151,3 +151,162 @@ fn worker_loop(shared: Arc<SharedPool>) {
         }
     }
 }
+
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+
+/// Context broadcast to spin-pool workers for a single synchronous parallel-for invocation.
+///
+/// The caller always blocks until every worker finishes reading `func`/`data` before returning,
+/// guaranteeing borrowed stack lifetimes remain valid for the duration of the dispatch.
+struct SpinJob {
+    func: fn(*const (), usize, usize),
+    data: *const (),
+    total_chunks: usize,
+}
+
+unsafe impl Send for SpinJob {}
+unsafe impl Sync for SpinJob {}
+
+struct SpinShared {
+    job: AtomicPtr<SpinJob>,
+    gen: AtomicUsize,
+    remaining: AtomicUsize,
+    shutdown: AtomicBool,
+}
+
+struct SpinOwner {
+    shared: Arc<SpinShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for SpinOwner {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.gen.fetch_add(1, Ordering::Release);
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Lock-free persistent spin-wait barrier pool for ultra-low-latency CPU matvecs.
+///
+/// Zero `Mutex`, zero `Condvar`, and zero heap allocations per layer dispatch.
+#[derive(Clone)]
+pub struct SpinPool {
+    owner: Arc<SpinOwner>,
+    num_threads: usize,
+}
+
+impl SpinPool {
+    /// Creates a pool with `num_threads` total participants (caller + `num_threads - 1` workers).
+    pub fn new(num_threads: usize) -> Self {
+        let count = num_threads.max(1);
+        let worker_count = count.saturating_sub(1);
+        let shared = Arc::new(SpinShared {
+            job: AtomicPtr::new(std::ptr::null_mut()),
+            gen: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+        });
+
+        let mut workers = Vec::with_capacity(worker_count);
+        for worker_id in 1..count {
+            let w_shared = Arc::clone(&shared);
+            workers.push(thread::spawn(move || spin_worker_loop(w_shared, worker_id, count)));
+        }
+
+        Self {
+            owner: Arc::new(SpinOwner { shared, workers }),
+            num_threads: count,
+        }
+    }
+
+    #[inline]
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    /// Runs `f(chunk_idx)` across `num_threads` workers for `chunk_idx in 0..total_chunks`.
+    ///
+    /// # Safety contract (enforced internally)
+    /// `SpinPool` blocks until all spawned workers complete before returning and dropping `f`.
+    pub fn parallel_for<F>(&self, total_chunks: usize, f: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        if total_chunks <= 1 || self.num_threads <= 1 {
+            for idx in 0..total_chunks {
+                f(idx);
+            }
+            return;
+        }
+
+        fn trampoline<F: Fn(usize) + Sync>(data: *const (), worker_id: usize, num_threads: usize) {
+            // SAFETY: caller blocks until all workers complete, keeping `data` alive and immutable.
+            let ctx = unsafe { &*(data as *const (&F, usize)) };
+            let (func, total) = ctx;
+            let mut idx = worker_id;
+            while idx < *total {
+                func(idx);
+                idx += num_threads;
+            }
+        }
+
+        let ctx: (&F, usize) = (&f, total_chunks);
+        let mut job = SpinJob {
+            func: trampoline::<F>,
+            data: (&ctx as *const (&F, usize)) as *const (),
+            total_chunks,
+        };
+
+        let shared = &self.owner.shared;
+        let worker_count = self.num_threads - 1;
+        shared.remaining.store(worker_count, Ordering::Relaxed);
+        shared.job.store(&mut job, Ordering::Release);
+        shared.gen.fetch_add(1, Ordering::Release);
+
+        // Caller participates as worker 0.
+        trampoline::<F>(job.data, 0, self.num_threads);
+
+        // Spin-wait until all worker threads finish reading `job` & `ctx`.
+        while shared.remaining.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+        shared.job.store(std::ptr::null_mut(), Ordering::Release);
+    }
+}
+
+fn spin_worker_loop(shared: Arc<SpinShared>, worker_id: usize, num_threads: usize) {
+    let mut last_gen = 0usize;
+    loop {
+        let mut spins = 0u32;
+        loop {
+            let cur_gen = shared.gen.load(Ordering::Acquire);
+            if cur_gen != last_gen {
+                last_gen = cur_gen;
+                break;
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 2048 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
+        }
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let job_ptr = shared.job.load(Ordering::Acquire);
+        if !job_ptr.is_null() {
+            // SAFETY: caller blocks until `remaining` reaches 0 before dropping `job`.
+            let job = unsafe { &*job_ptr };
+            let _ = job.total_chunks;
+            (job.func)(job.data, worker_id, num_threads);
+            shared.remaining.fetch_sub(1, Ordering::Release);
+        }
+    }
+}

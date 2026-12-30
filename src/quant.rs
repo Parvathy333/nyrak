@@ -1,4 +1,7 @@
-use crate::backend::simd::{dot_q4_0_f32_fast, dot_q8_0_f32_fast};
+use crate::backend::simd::{
+    dot_2rows_q4_0_q8_0, dot_2rows_q8_0_q8_0, dot_q4_0_f32_fast, dot_q8_0_f32_fast,
+    dot_row_q4_0_q8_0, dot_row_q4_k_q8_0, dot_row_q6_k_q8_0, dot_row_q8_0_q8_0,
+};
 use crate::error::{NyrakError, Result};
 
 /// Block size for symmetric INT8 (`Q8_0`) quantization.
@@ -7,11 +10,32 @@ pub const Q8_0_BLOCK_SIZE: usize = 32;
 /// Block size for symmetric 4-bit (`Q4_0`) quantization.
 pub const Q4_0_BLOCK_SIZE: usize = 32;
 
+/// Super-block size for GGML K-quants (`Q4_K`, `Q6_K`).
+pub const QK_K: usize = 256;
+
+/// Quantizes an FP32 activation slice into `Q8_0Block`s (reused across all rows of a matvec).
+#[inline]
+pub fn quantize_f32_to_q8_0(x: &[f32], out: &mut Vec<Q8_0Block>) -> Result<()> {
+    if x.is_empty() || x.len() % Q8_0_BLOCK_SIZE != 0 {
+        return Err(NyrakError::InvalidData {
+            context: "quantize_f32_to_q8_0",
+            message: format!(
+                "activation len ({}) must be a positive multiple of {Q8_0_BLOCK_SIZE}",
+                x.len()
+            ),
+        });
+    }
+    let nb = x.len() / Q8_0_BLOCK_SIZE;
+    out.clear();
+    out.reserve(nb);
+    for chunk in x.chunks_exact(Q8_0_BLOCK_SIZE) {
+        let arr: &[f32; Q8_0_BLOCK_SIZE] = chunk.try_into().expect("chunk size is 32");
+        out.push(Q8_0Block::from_f32(arr));
+    }
+    Ok(())
+}
+
 /// One symmetric 4-bit (`Q4_0`) block representing 32 values packed into 16 bytes + FP32 scale.
-///
-/// GGML nibble layout:
-/// - element `i` (`0..16`) uses the low nibble `(qs[i] & 0x0F) - 8`
-/// - element `i + 16` (`16..32`) uses the high nibble `(qs[i] >> 4) - 8`
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Q4_0Block {
     pub scale: f32,
@@ -19,7 +43,6 @@ pub struct Q4_0Block {
 }
 
 impl Q4_0Block {
-    /// Quantizes exactly 32 FP32 values into a `Q4_0Block`.
     #[inline]
     pub fn from_f32(values: &[f32; Q4_0_BLOCK_SIZE]) -> Self {
         let mut max_abs = 0.0f32;
@@ -32,7 +55,7 @@ impl Q4_0Block {
         if max_abs == 0.0 {
             return Self {
                 scale: 0.0,
-                qs: [0x88; Q4_0_BLOCK_SIZE / 2], // both nibbles = 8 => signed 0
+                qs: [0x88; Q4_0_BLOCK_SIZE / 2],
             };
         }
         let scale = max_abs / 7.0;
@@ -46,7 +69,6 @@ impl Q4_0Block {
         Self { scale, qs }
     }
 
-    /// Dequantizes this block into `out`.
     #[inline]
     pub fn to_f32(&self, out: &mut [f32; Q4_0_BLOCK_SIZE]) {
         for i in 0..16 {
@@ -58,7 +80,6 @@ impl Q4_0Block {
         }
     }
 
-    /// Direct dot product between 4-bit quantized weights and FP32 activations.
     #[inline]
     pub fn dot_f32(&self, x: &[f32; Q4_0_BLOCK_SIZE]) -> f32 {
         dot_q4_0_f32_fast(&self.qs, x, self.scale)
@@ -169,13 +190,35 @@ impl Q4_0Matrix {
         Ok(())
     }
 
-    /// Approximate compressed storage size in bytes (4-byte scale + 16-byte packed payload).
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * (4 + Q4_0_BLOCK_SIZE / 2)
     }
 }
 
-/// Computes `y = W * x` where `W` is `Q4_0` quantized `[rows, cols]` and `x` is FP32 `[cols]`.
+/// Computes `y = W * x` using `Q8_0`-quantized activations + 2-row tiled AVX2 integer dot products.
+pub fn matvec_q4_0_range(w: &Q4_0Matrix, x_q8: &[Q8_0Block], row_start: usize, y_out: &mut [f32]) {
+    let bpr = w.blocks_per_row();
+    let mut r = 0usize;
+    let count = y_out.len();
+    while r + 2 <= count {
+        let s0 = (row_start + r) * bpr;
+        let s1 = s0 + bpr;
+        let (v0, v1) = dot_2rows_q4_0_q8_0(
+            &w.blocks[s0..s0 + bpr],
+            &w.blocks[s1..s1 + bpr],
+            x_q8,
+        );
+        y_out[r] = v0;
+        y_out[r + 1] = v1;
+        r += 2;
+    }
+    if r < count {
+        let s0 = (row_start + r) * bpr;
+        y_out[r] = dot_row_q4_0_q8_0(&w.blocks[s0..s0 + bpr], x_q8);
+    }
+}
+
+/// Computes `y = W * x` where `W` is `Q4_0` `[rows, cols]` and `x` is FP32 `[cols]`.
 pub fn matvec_q4_0(w: &Q4_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()> {
     if x.len() != w.cols() || y.len() != w.rows() {
         return Err(NyrakError::ShapeMismatch {
@@ -184,23 +227,13 @@ pub fn matvec_q4_0(w: &Q4_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()> {
             got: format!("x len {}, y len {}", x.len(), y.len()),
         });
     }
-    for (row_idx, out_val) in y.iter_mut().enumerate() {
-        let mut acc = 0.0f32;
-        for (b_idx, block) in w.row_blocks(row_idx).iter().enumerate() {
-            let offset = b_idx * Q4_0_BLOCK_SIZE;
-            let x_arr: &[f32; Q4_0_BLOCK_SIZE] = x[offset..offset + Q4_0_BLOCK_SIZE]
-                .try_into()
-                .expect("slice size is 32");
-            acc += block.dot_f32(x_arr);
-        }
-        *out_val = acc;
-    }
+    let mut x_q8 = Vec::with_capacity(x.len() / Q8_0_BLOCK_SIZE);
+    quantize_f32_to_q8_0(x, &mut x_q8)?;
+    matvec_q4_0_range(w, &x_q8, 0, y);
     Ok(())
 }
 
 /// One symmetric INT8 quantization block representing 32 FP32 values.
-///
-/// Dequantization: `x[i] ≈ scale * q[i]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Q8_0Block {
     pub scale: f32,
@@ -208,7 +241,6 @@ pub struct Q8_0Block {
 }
 
 impl Q8_0Block {
-    /// Quantizes exactly 32 FP32 values into a `Q8_0Block`.
     #[inline]
     pub fn from_f32(values: &[f32; Q8_0_BLOCK_SIZE]) -> Self {
         let mut max_abs = 0.0f32;
@@ -233,7 +265,6 @@ impl Q8_0Block {
         Self { scale, q }
     }
 
-    /// Dequantizes this block into `out`.
     #[inline]
     pub fn to_f32(&self, out: &mut [f32; Q8_0_BLOCK_SIZE]) {
         for i in 0..Q8_0_BLOCK_SIZE {
@@ -241,7 +272,6 @@ impl Q8_0Block {
         }
     }
 
-    /// Direct dot product between quantized weights and FP32 activations.
     #[inline]
     pub fn dot_f32(&self, x: &[f32; Q8_0_BLOCK_SIZE]) -> f32 {
         dot_q8_0_f32_fast(&self.q, x, self.scale)
@@ -257,7 +287,6 @@ pub struct Q8_0Matrix {
 }
 
 impl Q8_0Matrix {
-    /// Quantizes a contiguous row-major FP32 matrix `[rows, cols]`.
     pub fn from_f32(data: &[f32], rows: usize, cols: usize) -> Result<Self> {
         if cols == 0 || cols % Q8_0_BLOCK_SIZE != 0 {
             return Err(NyrakError::InvalidData {
@@ -276,18 +305,14 @@ impl Q8_0Matrix {
                 got: format!("{} elements", data.len()),
             });
         }
-
-        let num_blocks = expected / Q8_0_BLOCK_SIZE;
-        let mut blocks = Vec::with_capacity(num_blocks);
+        let mut blocks = Vec::with_capacity(expected / Q8_0_BLOCK_SIZE);
         for chunk in data.chunks_exact(Q8_0_BLOCK_SIZE) {
             let arr: &[f32; Q8_0_BLOCK_SIZE] = chunk.try_into().expect("chunk size is 32");
             blocks.push(Q8_0Block::from_f32(arr));
         }
-
         Ok(Self { rows, cols, blocks })
     }
 
-    /// Builds a `Q8_0Matrix` directly from pre-quantized blocks without FP32 expansion.
     pub fn from_blocks(rows: usize, cols: usize, blocks: Vec<Q8_0Block>) -> Result<Self> {
         if cols == 0 || cols % Q8_0_BLOCK_SIZE != 0 {
             return Err(NyrakError::InvalidData {
@@ -311,7 +336,6 @@ impl Q8_0Matrix {
         Ok(Self { rows, cols, blocks })
     }
 
-    /// Extracts and dequantizes a single row into `out` (used for embedding lookups).
     pub fn dequantize_row(&self, row: usize, out: &mut [f32]) -> Result<()> {
         if row >= self.rows {
             return Err(NyrakError::OutOfBounds {
@@ -327,9 +351,8 @@ impl Q8_0Matrix {
                 got: format!("out len {}", out.len()),
             });
         }
-        let row_blocks = self.row_blocks(row);
         let mut tmp = [0.0f32; Q8_0_BLOCK_SIZE];
-        for (b_idx, block) in row_blocks.iter().enumerate() {
+        for (b_idx, block) in self.row_blocks(row).iter().enumerate() {
             block.to_f32(&mut tmp);
             let off = b_idx * Q8_0_BLOCK_SIZE;
             out[off..off + Q8_0_BLOCK_SIZE].copy_from_slice(&tmp);
@@ -359,13 +382,35 @@ impl Q8_0Matrix {
         &self.blocks[start..start + bpr]
     }
 
-    /// Approximate compressed storage size in bytes (4-byte scale + 32-byte payload per block).
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * (4 + Q8_0_BLOCK_SIZE)
     }
 }
 
-/// Computes `y = W * x` where `W` is `Q8_0` quantized `[rows, cols]` and `x` is FP32 `[cols]`.
+/// Computes `y = W * x` using `Q8_0`-quantized activations + 2-row tiled AVX2 integer dot products.
+pub fn matvec_q8_0_range(w: &Q8_0Matrix, x_q8: &[Q8_0Block], row_start: usize, y_out: &mut [f32]) {
+    let bpr = w.blocks_per_row();
+    let mut r = 0usize;
+    let count = y_out.len();
+    while r + 2 <= count {
+        let s0 = (row_start + r) * bpr;
+        let s1 = s0 + bpr;
+        let (v0, v1) = dot_2rows_q8_0_q8_0(
+            &w.blocks[s0..s0 + bpr],
+            &w.blocks[s1..s1 + bpr],
+            x_q8,
+        );
+        y_out[r] = v0;
+        y_out[r + 1] = v1;
+        r += 2;
+    }
+    if r < count {
+        let s0 = (row_start + r) * bpr;
+        y_out[r] = dot_row_q8_0_q8_0(&w.blocks[s0..s0 + bpr], x_q8);
+    }
+}
+
+/// Computes `y = W * x` where `W` is `Q8_0` `[rows, cols]` and `x` is FP32 `[cols]`.
 pub fn matvec_q8_0(w: &Q8_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()> {
     if x.len() != w.cols() || y.len() != w.rows() {
         return Err(NyrakError::ShapeMismatch {
@@ -374,16 +419,267 @@ pub fn matvec_q8_0(w: &Q8_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()> {
             got: format!("x len {}, y len {}", x.len(), y.len()),
         });
     }
-    for (row_idx, out_val) in y.iter_mut().enumerate() {
-        let row_blocks = w.row_blocks(row_idx);
-        let mut acc = 0.0f32;
-        for (b_idx, block) in row_blocks.iter().enumerate() {
-            let offset = b_idx * Q8_0_BLOCK_SIZE;
-            let x_arr: &[f32; Q8_0_BLOCK_SIZE] =
-                x[offset..offset + Q8_0_BLOCK_SIZE].try_into().expect("slice size is 32");
-            acc += block.dot_f32(x_arr);
+    let mut x_q8 = Vec::with_capacity(x.len() / Q8_0_BLOCK_SIZE);
+    quantize_f32_to_q8_0(x, &mut x_q8)?;
+    matvec_q8_0_range(w, &x_q8, 0, y);
+    Ok(())
+}
+
+/// One GGML `Q4_K` super-block representing 256 quantized weights (zero FP32 expansion).
+#[derive(Debug, Clone, Copy)]
+pub struct Q4KBlock {
+    pub d: f32,
+    pub dmin: f32,
+    pub scales: [u8; 12],
+    pub qs: [u8; 128],
+}
+
+impl Q4KBlock {
+    pub fn to_f32(&self, out: &mut [f32; QK_K]) {
+        let get_sm = |j: usize| -> (u8, u8) {
+            if j < 4 {
+                (self.scales[j] & 63, self.scales[j + 4] & 63)
+            } else {
+                (
+                    (self.scales[j + 4] & 0x0F) | ((self.scales[j - 4] >> 6) << 4),
+                    (self.scales[j + 4] >> 4) | ((self.scales[j] >> 6) << 4),
+                )
+            }
+        };
+        let mut out_pos = 0usize;
+        let mut is = 0usize;
+        for j in 0..4 {
+            let (sc1, m1) = get_sm(is);
+            let (sc2, m2) = get_sm(is + 1);
+            let d1 = self.d * sc1 as f32;
+            let min1 = self.dmin * m1 as f32;
+            let d2 = self.d * sc2 as f32;
+            let min2 = self.dmin * m2 as f32;
+            let qslice = &self.qs[j * 32..(j + 1) * 32];
+            for &b in qslice {
+                out[out_pos] = d1 * (b & 0x0F) as f32 - min1;
+                out_pos += 1;
+            }
+            for &b in qslice {
+                out[out_pos] = d2 * (b >> 4) as f32 - min2;
+                out_pos += 1;
+            }
+            is += 2;
         }
-        *out_val = acc;
     }
+}
+
+/// Row-major `Q4_K` quantized matrix `[rows, cols]` where `cols % 256 == 0`.
+#[derive(Debug, Clone)]
+pub struct Q4KMatrix {
+    rows: usize,
+    cols: usize,
+    blocks: Vec<Q4KBlock>,
+}
+
+impl Q4KMatrix {
+    pub fn from_blocks(rows: usize, cols: usize, blocks: Vec<Q4KBlock>) -> Result<Self> {
+        if cols == 0 || cols % QK_K != 0 {
+            return Err(NyrakError::InvalidData {
+                context: "Q4KMatrix::from_blocks",
+                message: format!("cols ({cols}) must be a positive multiple of {QK_K}"),
+            });
+        }
+        let expected = rows
+            .checked_mul(cols / QK_K)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "Q4KMatrix::from_blocks",
+                message: "matrix dimensions overflow".to_string(),
+            })?;
+        if blocks.len() != expected {
+            return Err(NyrakError::ShapeMismatch {
+                context: "Q4KMatrix::from_blocks",
+                expected: format!("{expected} super-blocks for [{rows}, {cols}]"),
+                got: format!("{} super-blocks", blocks.len()),
+            });
+        }
+        Ok(Self { rows, cols, blocks })
+    }
+
+    #[inline]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub fn blocks_per_row(&self) -> usize {
+        self.cols / QK_K
+    }
+
+    pub fn dequantize_row(&self, row: usize, out: &mut [f32]) -> Result<()> {
+        if row >= self.rows || out.len() != self.cols {
+            return Err(NyrakError::OutOfBounds {
+                context: "Q4KMatrix::dequantize_row",
+                index: row,
+                len: self.rows,
+            });
+        }
+        let bpr = self.blocks_per_row();
+        let start = row * bpr;
+        let mut tmp = [0.0f32; QK_K];
+        for (i, block) in self.blocks[start..start + bpr].iter().enumerate() {
+            block.to_f32(&mut tmp);
+            out[i * QK_K..(i + 1) * QK_K].copy_from_slice(&tmp);
+        }
+        Ok(())
+    }
+
+    /// Packed byte footprint (2*4 scales + 12 scale bytes + 128 qs bytes ≈ 148 B/block).
+    pub fn byte_size(&self) -> usize {
+        self.blocks.len() * std::mem::size_of::<Q4KBlock>()
+    }
+}
+
+pub fn matvec_q4_k_range(w: &Q4KMatrix, x_q8: &[Q8_0Block], row_start: usize, y_out: &mut [f32]) {
+    let bpr = w.blocks_per_row();
+    for (r, out_val) in y_out.iter_mut().enumerate() {
+        let start = (row_start + r) * bpr;
+        *out_val = dot_row_q4_k_q8_0(&w.blocks[start..start + bpr], x_q8);
+    }
+}
+
+pub fn matvec_q4_k(w: &Q4KMatrix, x: &[f32], y: &mut [f32]) -> Result<()> {
+    if x.len() != w.cols() || y.len() != w.rows() {
+        return Err(NyrakError::ShapeMismatch {
+            context: "matvec_q4_k",
+            expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+            got: format!("x len {}, y len {}", x.len(), y.len()),
+        });
+    }
+    let mut x_q8 = Vec::with_capacity(x.len() / Q8_0_BLOCK_SIZE);
+    quantize_f32_to_q8_0(x, &mut x_q8)?;
+    matvec_q4_k_range(w, &x_q8, 0, y);
+    Ok(())
+}
+
+/// One GGML `Q6_K` super-block representing 256 quantized weights (zero FP32 expansion).
+#[derive(Debug, Clone, Copy)]
+pub struct Q6KBlock {
+    pub ql: [u8; 128],
+    pub qh: [u8; 64],
+    pub scales: [i8; 16],
+    pub d: f32,
+}
+
+impl Q6KBlock {
+    pub fn to_f32(&self, out: &mut [f32; QK_K]) {
+        for n in (0..QK_K).step_by(128) {
+            let ql_s = &self.ql[n / 2..n / 2 + 64];
+            let qh_s = &self.qh[n / 4..n / 4 + 32];
+            let sc_s = &self.scales[n / 16..n / 16 + 8];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql_s[l] & 0x0F) as i32) | (((qh_s[l] >> 0) & 3) as i32) << 4) - 32;
+                let q2 = (((ql_s[l + 32] & 0x0F) as i32) | (((qh_s[l] >> 2) & 3) as i32) << 4) - 32;
+                let q3 = (((ql_s[l] >> 4) as i32) | (((qh_s[l] >> 4) & 3) as i32) << 4) - 32;
+                let q4 = (((ql_s[l + 32] >> 4) as i32) | (((qh_s[l] >> 6) & 3) as i32) << 4) - 32;
+                out[n + l] = self.d * (sc_s[is] as f32) * q1 as f32;
+                out[n + l + 32] = self.d * (sc_s[is + 2] as f32) * q2 as f32;
+                out[n + l + 64] = self.d * (sc_s[is + 4] as f32) * q3 as f32;
+                out[n + l + 96] = self.d * (sc_s[is + 6] as f32) * q4 as f32;
+            }
+        }
+    }
+}
+
+/// Row-major `Q6_K` quantized matrix `[rows, cols]` where `cols % 256 == 0`.
+#[derive(Debug, Clone)]
+pub struct Q6KMatrix {
+    rows: usize,
+    cols: usize,
+    blocks: Vec<Q6KBlock>,
+}
+
+impl Q6KMatrix {
+    pub fn from_blocks(rows: usize, cols: usize, blocks: Vec<Q6KBlock>) -> Result<Self> {
+        if cols == 0 || cols % QK_K != 0 {
+            return Err(NyrakError::InvalidData {
+                context: "Q6KMatrix::from_blocks",
+                message: format!("cols ({cols}) must be a positive multiple of {QK_K}"),
+            });
+        }
+        let expected = rows
+            .checked_mul(cols / QK_K)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "Q6KMatrix::from_blocks",
+                message: "matrix dimensions overflow".to_string(),
+            })?;
+        if blocks.len() != expected {
+            return Err(NyrakError::ShapeMismatch {
+                context: "Q6KMatrix::from_blocks",
+                expected: format!("{expected} super-blocks for [{rows}, {cols}]"),
+                got: format!("{} super-blocks", blocks.len()),
+            });
+        }
+        Ok(Self { rows, cols, blocks })
+    }
+
+    #[inline]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[inline]
+    pub fn blocks_per_row(&self) -> usize {
+        self.cols / QK_K
+    }
+
+    pub fn dequantize_row(&self, row: usize, out: &mut [f32]) -> Result<()> {
+        if row >= self.rows || out.len() != self.cols {
+            return Err(NyrakError::OutOfBounds {
+                context: "Q6KMatrix::dequantize_row",
+                index: row,
+                len: self.rows,
+            });
+        }
+        let bpr = self.blocks_per_row();
+        let start = row * bpr;
+        let mut tmp = [0.0f32; QK_K];
+        for (i, block) in self.blocks[start..start + bpr].iter().enumerate() {
+            block.to_f32(&mut tmp);
+            out[i * QK_K..(i + 1) * QK_K].copy_from_slice(&tmp);
+        }
+        Ok(())
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.blocks.len() * std::mem::size_of::<Q6KBlock>()
+    }
+}
+
+pub fn matvec_q6_k_range(w: &Q6KMatrix, x_q8: &[Q8_0Block], row_start: usize, y_out: &mut [f32]) {
+    let bpr = w.blocks_per_row();
+    for (r, out_val) in y_out.iter_mut().enumerate() {
+        let start = (row_start + r) * bpr;
+        *out_val = dot_row_q6_k_q8_0(&w.blocks[start..start + bpr], x_q8);
+    }
+}
+
+pub fn matvec_q6_k(w: &Q6KMatrix, x: &[f32], y: &mut [f32]) -> Result<()> {
+    if x.len() != w.cols() || y.len() != w.rows() {
+        return Err(NyrakError::ShapeMismatch {
+            context: "matvec_q6_k",
+            expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+            got: format!("x len {}, y len {}", x.len(), y.len()),
+        });
+    }
+    let mut x_q8 = Vec::with_capacity(x.len() / Q8_0_BLOCK_SIZE);
+    quantize_f32_to_q8_0(x, &mut x_q8)?;
+    matvec_q6_k_range(w, &x_q8, 0, y);
     Ok(())
 }

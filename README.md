@@ -10,9 +10,9 @@
 <p align="center">
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-454.5%20KiB-38bdf8" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-25%20passed-22c55e" />
-  <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA-a855f7" />
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-550.5%20KiB-38bdf8" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-31%20passed-22c55e" />
+  <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA%20int8-a855f7" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-64748b" />
 </p>
 
@@ -43,22 +43,23 @@ Most inference engines either pull in giant dependency trees or crash with out-o
 
 ## Benchmarks
 
-Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-only**, release build with zero external crates):
+Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-only**, release build, **0 external crates**, **`550.5 KiB`** binary):
 
-### Scalar → `AVX2 + FMA` Kernel Speedup (`1024 × 1024`, 40 iters)
+### `AVX2 + FMA` Integer `maddubs` + Lock-Free `SpinPool` (`nyrak bench`)
 
-| Kernel | Weight Size | Before (Scalar) | After (`AVX2+FMA`) | Speedup |
-| :--- | :--- | :--- | :--- | :--- |
-| **`FP32` (1T)** | `4.00 MiB` | `0.371 ms` (`5.66 GFLOP/s`) | **`0.200 ms` (`10.51 GFLOP/s`)** | **1.86× faster** |
-| **`Q8_0` (1T)** | `1.12 MiB` (3.56× smaller) | `1.951 ms` (`1.08 GFLOP/s`) | **`0.210 ms` (`10.00 GFLOP/s`)** | **9.29× faster** |
-| **`Q4_0` (1T)** | `0.62 MiB` (6.40× smaller) | `1.325 ms` (`1.58 GFLOP/s`) | **`0.241 ms` (`8.70 GFLOP/s`)** | **5.50× faster** |
+| Shape | FP32 (1T) | Q8_0 (1T) | Q4_0 (1T) | Q8_0 (4T SpinPool) | Q4_0 (4T SpinPool) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`1024 × 1024`** | `0.174 ms` (`12.06 GFLOP/s`) | `0.157 ms` (`13.40 GFLOP/s`) | `0.116 ms` (`18.08 GFLOP/s`) | **`0.027 ms` (`77.44 GFLOP/s`)** | **`0.033 ms` (`64.15 GFLOP/s`)** |
+| **`4096 × 4096`** | `4.019 ms` (`8.35 GFLOP/s`) | `2.014 ms` (`16.66 GFLOP/s`) | `1.957 ms` (`17.14 GFLOP/s`) | **`1.050 ms` (`31.96 GFLOP/s`)** | **`0.568 ms` (`59.05 GFLOP/s`)** |
+| **`32000 × 2048`** *(LM head)* | `17.096 ms` (`7.67 GFLOP/s`) | `6.697 ms` (`19.57 GFLOP/s`) | `4.321 ms` (`30.34 GFLOP/s`) | **`3.999 ms` (`32.78 GFLOP/s`)** | **`2.780 ms` (`47.14 GFLOP/s`)** |
 
 ### End-to-End Real Model Inference (`stories15M`, 60 tokens, greedy)
 
-| Model | Weights in RAM | Before (Scalar) | After (`AVX2+FMA`) | Speedup |
+| Model | Weights in RAM | v0.1.0 (FP32 SIMD) | Current (`int8 AVX2 + SpinPool`) | Speedup |
 | :--- | :--- | :--- | :--- | :--- |
-| **`stories15M-q8_0.gguf`** | `26.20 MiB` | `85.39 tok/s` (`0.70 s`) | **`203.86 tok/s` (`0.29 s`)** | **2.39× faster** |
-| **`stories15M-q4_0.gguf`** | `18.95 MiB` | `36.02 tok/s` (`1.67 s`) | **`228.14 tok/s` (`0.26 s`)** | **6.33× faster** |
+| **`stories15M-q8_0.gguf` (1T)** | `26.20 MiB` | `203.86 tok/s` (`0.29 s`) | **`408.22 tok/s` (`0.15 s`)** | **2.00× faster** |
+| **`stories15M-q4_0.gguf` (1T)** | `18.95 MiB` | `228.14 tok/s` (`0.26 s`) | **`381.64 tok/s` (`0.16 s`)** | **1.67× faster** |
+| **`stories15M-q4_0.gguf` (4T)** | `18.95 MiB` | `228.14 tok/s` (`0.26 s`) | **`649.50 tok/s` (`0.09 s`)** | **2.85× faster** |
 
 ### Speculative Decoding Verification (`stories15M-q4_0` → `stories15M-q8_0`, `gamma = 4`)
 - **Accepted drafts:** `45 / 62` (**`72.6%`**)
