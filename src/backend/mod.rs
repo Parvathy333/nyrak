@@ -55,6 +55,13 @@ pub trait Backend {
     /// Quantized matrix-vector multiply: `y = W_q6_k * x`.
     fn matvec_q6_k(&self, w: &Q6KMatrix, x: &[f32], y: &mut [f32]) -> Result<()>;
 
+    /// Executes `count` indexed work items across the backend's thread pool in a SINGLE barrier.
+    fn parallel_dispatch(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        for i in 0..count {
+            f(i);
+        }
+    }
+
     /// Quantized matrix-vector multiply using pre-quantized activations.
     fn matvec_q6_k_preq(&self, w: &Q6KMatrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
         let _ = (w, x_q8, y);

@@ -372,11 +372,102 @@ impl Tokenizer {
         self.vocab.get(id).map(|s| s.as_str())
     }
 
-    /// Encodes UTF-8 text into token IDs using the detected tokenizer profile.
+    /// Known chat/control special tokens parsed literally before BPE splitting.
+    const SPECIAL_TOKENS: &'static [&'static str] = &[
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|endoftext|>",
+        "<|assistant|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<|system|>",
+        "<|user|>",
+        "<|end|>",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<s>",
+        "</s>",
+    ];
+
+    /// End-of-turn / EOS special tokens that terminate assistant generation cleanly.
+    const STOP_SPECIAL_TOKENS: &'static [&'static str] = &[
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|eot_id|>",
+        "<|end_of_text|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "</s>",
+    ];
+
+    /// Collects `eos_id` plus every known end-of-turn special token ID present in the vocab.
+    pub fn stop_token_ids(&self) -> Vec<usize> {
+        let mut ids = Vec::new();
+        if let Some(eos) = self.eos_id {
+            ids.push(eos);
+        }
+        for &tok in Self::STOP_SPECIAL_TOKENS {
+            if let Some(&id) = self.token_to_id.get(tok) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Encodes UTF-8 text into token IDs, matching known literal special tokens before BPE.
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        if add_bos {
+            if let Some(bos) = self.bos_id {
+                out.push(bos);
+            }
+        }
+        if text.is_empty() {
+            return out;
+        }
+
+        // Fast check: collect special tokens actually present in this tokenizer's vocab.
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut next_match: Option<(usize, &str, usize)> = None;
+            for &spec in Self::SPECIAL_TOKENS {
+                if let Some(&id) = self.token_to_id.get(spec) {
+                    if let Some(idx) = rest.find(spec) {
+                        if next_match.map(|(best, _, _)| idx < best).unwrap_or(true) {
+                            next_match = Some((idx, spec, id));
+                        }
+                    }
+                }
+            }
+            match next_match {
+                Some((idx, spec, id)) => {
+                    if idx > 0 {
+                        self.encode_segment(&rest[..idx], &mut out);
+                    }
+                    out.push(id);
+                    rest = &rest[idx + spec.len()..];
+                }
+                None => {
+                    self.encode_segment(rest, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_segment(&self, text: &str, out: &mut Vec<usize>) {
+        if text.is_empty() {
+            return;
+        }
         match self.profile {
-            TokenizerProfile::SentencePiece => self.encode_sentencepiece(text, add_bos),
-            TokenizerProfile::Gpt2ByteLevel => self.encode_gpt2(text, add_bos),
+            TokenizerProfile::SentencePiece => out.extend(self.encode_sentencepiece(text, false)),
+            TokenizerProfile::Gpt2ByteLevel => out.extend(self.encode_gpt2(text, false)),
         }
     }
 

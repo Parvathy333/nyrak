@@ -125,6 +125,16 @@ pub fn load_model_auto<B: Backend>(
     backend: B,
     rope_override: Option<RopeMode>,
 ) -> Result<LoadedModel<B>> {
+    load_model_auto_with_ctx(gguf, backend, rope_override, None)
+}
+
+/// Same as `load_model_auto`, with an optional `max_context_len` cap (`-c` / `--ctx`).
+pub fn load_model_auto_with_ctx<B: Backend>(
+    gguf: &GgufFile,
+    backend: B,
+    rope_override: Option<RopeMode>,
+    max_context_len: Option<usize>,
+) -> Result<LoadedModel<B>> {
     let arch = gguf
         .architecture()
         .ok_or_else(|| NyrakError::InvalidData {
@@ -136,7 +146,8 @@ pub fn load_model_auto<B: Backend>(
         "llama" | "mistral" | "tinyllama" | "smollm" | "llama4" | "qwen2" | "qwen2.5"
         | "qwen3" | "gemma" | "gemma2" | "gemma3" | "phi3" | "phi4" | "mixtral" | "qwen2moe"
         | "qwen3moe" => {
-            let mut model = LlamaModel::from_gguf_with_prefix(gguf, &arch, backend)?;
+            let mut model =
+                LlamaModel::from_gguf_with_prefix_and_ctx(gguf, &arch, max_context_len, backend)?;
             let detected_rope = match arch.as_str() {
                 "qwen2" | "qwen2.5" | "qwen3" | "qwen2moe" | "qwen3moe" | "smollm" | "gemma"
                 | "gemma2" | "gemma3" | "phi3" | "phi4" => RopeMode::NeoX,

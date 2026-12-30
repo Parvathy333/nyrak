@@ -269,6 +269,22 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn parallel_dispatch(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if count <= 1 {
+            if count == 1 {
+                f(0);
+            }
+            return;
+        }
+        if let Some(pool) = self.pool.as_ref() {
+            pool.parallel_for(count, |idx| f(idx));
+        } else {
+            for i in 0..count {
+                f(i);
+            }
+        }
+    }
+
     fn matvec_q6_k_preq(&self, w: &Q6KMatrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
         if x_q8.blocks.len() * 32 != w.cols() || y.len() != w.rows() {
             return Err(NyrakError::ShapeMismatch {

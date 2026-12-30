@@ -114,6 +114,45 @@ impl WeightMatrix {
         }
     }
 
+    /// Single-threaded pre-quantized matvec (safe inside an outer `parallel_dispatch`, no `B: Sync` needed).
+    #[inline]
+    pub fn matvec_preq_single(
+        &self,
+        x: &[f32],
+        x_q8: Option<&PreQuantQ8>,
+        y: &mut [f32],
+    ) -> Result<()> {
+        match (self, x_q8) {
+            (Self::F32 { data, rows, cols }, _) => {
+                for r in 0..*rows {
+                    let row = &data[r * cols..(r + 1) * cols];
+                    y[r] = crate::backend::simd::dot_f32_fast(row, x);
+                }
+                Ok(())
+            }
+            (Self::Q8_0(m), Some(q)) => {
+                crate::quant::matvec_q8_0_range(m, &q.blocks, 0, y);
+                Ok(())
+            }
+            (Self::Q4_0(m), Some(q)) => {
+                crate::quant::matvec_q4_0_range_fast(m, &q.blocks, &q.sums, 0, y);
+                Ok(())
+            }
+            (Self::Q4K(m), Some(q)) => {
+                crate::quant::matvec_q4_k_range_fast(m, &q.blocks, &q.sums, 0, y);
+                Ok(())
+            }
+            (Self::Q6K(m), Some(q)) => {
+                crate::quant::matvec_q6_k_range(m, &q.blocks, 0, y);
+                Ok(())
+            }
+            _ => Err(NyrakError::InvalidData {
+                context: "WeightMatrix::matvec_preq_single",
+                message: "missing pre-quantized activations for quantized matrix".to_string(),
+            }),
+        }
+    }
+
     #[inline]
     pub fn is_quantized(&self) -> bool {
         !matches!(self, Self::F32 { .. })
@@ -890,6 +929,18 @@ impl<B: Backend> LlamaModel<B> {
 
     /// Loads any supported modern decoder GGUF model using its metadata key prefix.
     pub fn from_gguf_with_prefix(gguf: &GgufFile, prefix: &str, backend: B) -> Result<Self> {
+        Self::from_gguf_with_prefix_and_ctx(gguf, prefix, None, backend)
+    }
+
+    /// Loads any supported modern decoder GGUF model with an optional `max_context_len` cap.
+    ///
+    /// Capping context avoids allocating huge 32K-128K KV caches when running smaller prompts.
+    pub fn from_gguf_with_prefix_and_ctx(
+        gguf: &GgufFile,
+        prefix: &str,
+        max_context_len: Option<usize>,
+        backend: B,
+    ) -> Result<Self> {
         let p = prefix.to_ascii_lowercase();
         let is_gemma = matches!(p.as_str(), "gemma" | "gemma2" | "gemma3");
         let is_gemma2 = p == "gemma2";
@@ -971,7 +1022,11 @@ impl<B: Backend> LlamaModel<B> {
             });
         }
 
-        let context_len = get_opt_usize("context_length").unwrap_or(2048);
+        let trained_ctx = get_opt_usize("context_length").unwrap_or(2048);
+        let context_len = match max_context_len {
+            Some(cap) if cap > 0 => cap.min(trained_ctx),
+            _ => trained_ctx,
+        };
         let norm_eps = get_opt_f32("attention.layer_norm_rms_epsilon")
             .unwrap_or(if is_gemma { 1e-6 } else { 1e-5 });
         let rope_theta = get_opt_f32("rope.freq_base").unwrap_or(if is_gemma3 {
@@ -1266,15 +1321,38 @@ impl<B: Backend> Model for LlamaModel<B> {
                 &mut self.state.xb,
             )?;
 
-            // Quantize `xb` ONCE and share across wq, wk, wv (3x fewer quantizations per layer!).
+            // Quantize `xb` ONCE and run wq, wk, wv across a single pool barrier when possible.
             let use_preq = dim % 32 == 0
                 && (layer.wq.is_quantized() || layer.wk.is_quantized() || layer.wv.is_quantized());
             if use_preq {
                 self.backend.quantize_q8(&self.state.xb, &mut self.state.xb_q8)?;
                 let q8 = Some(&self.state.xb_q8);
-                layer.wq.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.q)?;
-                layer.wk.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.k)?;
-                layer.wv.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.v)?;
+                let q_ptr = self.state.q.as_mut_ptr() as usize;
+                let k_ptr = self.state.k.as_mut_ptr() as usize;
+                let v_ptr = self.state.v.as_mut_ptr() as usize;
+                let q_len = self.state.q.len();
+                let k_len = self.state.k.len();
+                let v_len = self.state.v.len();
+                let xb_ref = &self.state.xb;
+                self.backend.parallel_dispatch(3, &|idx| {
+                    // SAFETY: indices 0, 1, 2 write to strictly disjoint q, k, v buffers.
+                    unsafe {
+                        match idx {
+                            0 => {
+                                let out = std::slice::from_raw_parts_mut(q_ptr as *mut f32, q_len);
+                                let _ = layer.wq.matvec_preq_single(xb_ref, q8, out);
+                            }
+                            1 => {
+                                let out = std::slice::from_raw_parts_mut(k_ptr as *mut f32, k_len);
+                                let _ = layer.wk.matvec_preq_single(xb_ref, q8, out);
+                            }
+                            _ => {
+                                let out = std::slice::from_raw_parts_mut(v_ptr as *mut f32, v_len);
+                                let _ = layer.wv.matvec_preq_single(xb_ref, q8, out);
+                            }
+                        }
+                    }
+                });
             } else {
                 layer.wq.matvec(&self.backend, &self.state.xb, &mut self.state.q)?;
                 layer.wk.matvec(&self.backend, &self.state.xb, &mut self.state.k)?;
@@ -1412,14 +1490,27 @@ impl<B: Backend> Model for LlamaModel<B> {
                     &mut self.state.moe_logits,
                 )?;
             } else {
-                // Quantize `xb` ONCE and share across w_gate and w_up (2x fewer quantizations!).
+                // Quantize `xb` ONCE and run w_gate + w_up across a single pool barrier!
                 let use_preq = dim % 32 == 0
                     && (layer.w_gate.is_quantized() || layer.w_up.is_quantized());
                 if use_preq {
                     self.backend.quantize_q8(&self.state.xb, &mut self.state.xb_q8)?;
                     let q8 = Some(&self.state.xb_q8);
-                    layer.w_gate.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.hb)?;
-                    layer.w_up.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.hb2)?;
+                    let hb_ptr = self.state.hb.as_mut_ptr() as usize;
+                    let hb2_ptr = self.state.hb2.as_mut_ptr() as usize;
+                    let xb_ref = &self.state.xb;
+                    self.backend.parallel_dispatch(2, &|idx| {
+                        // SAFETY: indices 0 and 1 write to strictly disjoint hb and hb2 buffers.
+                        unsafe {
+                            if idx == 0 {
+                                let out = std::slice::from_raw_parts_mut(hb_ptr as *mut f32, ffn_dim);
+                                let _ = layer.w_gate.matvec_preq_single(xb_ref, q8, out);
+                            } else {
+                                let out = std::slice::from_raw_parts_mut(hb2_ptr as *mut f32, ffn_dim);
+                                let _ = layer.w_up.matvec_preq_single(xb_ref, q8, out);
+                            }
+                        }
+                    });
                 } else {
                     layer.w_gate.matvec(&self.backend, &self.state.xb, &mut self.state.hb)?;
                     layer.w_up.matvec(&self.backend, &self.state.xb, &mut self.state.hb2)?;

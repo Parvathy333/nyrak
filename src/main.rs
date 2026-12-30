@@ -1,8 +1,8 @@
 use nyrak::doctor::escape_json;
 use nyrak::{
-    generate_speculative, generate_tokens, load_model_auto, Backend, CpuBackend, GgufFile,
-    HostInfo, LoadedModel, Model, PreflightReport, Q4_0Matrix, Q8_0Matrix, RopeMode, Sampler,
-    SamplerConfig, Tokenizer,
+    generate_speculative, generate_tokens_with_control, load_model_auto_with_ctx, Backend,
+    ChatMessage, ChatTemplate, CpuBackend, GgufFile, HostInfo, LoadedModel, Model, PreflightReport,
+    Q4_0Matrix, Q8_0Matrix, RopeMode, Sampler, SamplerConfig, Tokenizer,
 };
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -183,6 +183,9 @@ struct RunArgs {
     sampler_cfg: SamplerConfig,
     rope_mode: Option<RopeMode>,
     threads: usize,
+    ctx_cap: Option<usize>,
+    chat_mode: bool,
+    template: Option<String>,
     as_json: bool,
 }
 
@@ -197,6 +200,9 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
     let mut sampler_cfg = SamplerConfig::default();
     let mut rope_mode = None;
     let mut threads = 1usize;
+    let mut ctx_cap = None;
+    let mut chat_mode = false;
+    let mut template = None;
     let mut as_json = false;
 
     let mut i = 1usize;
@@ -323,6 +329,32 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
                     std::process::exit(1);
                 }
             }
+            "-c" | "--ctx" => {
+                if let Some(v) = args.get(i + 1) {
+                    ctx_cap = Some(v.parse::<usize>().unwrap_or_else(|_| {
+                        eprintln!("invalid --ctx: {v}");
+                        std::process::exit(1);
+                    }).max(1));
+                    i += 2;
+                } else {
+                    eprintln!("missing value for --ctx");
+                    std::process::exit(1);
+                }
+            }
+            "--chat" => {
+                chat_mode = true;
+                i += 1;
+            }
+            "--template" => {
+                if let Some(v) = args.get(i + 1) {
+                    template = Some(v.clone());
+                    chat_mode = true;
+                    i += 2;
+                } else {
+                    eprintln!("missing value for --template");
+                    std::process::exit(1);
+                }
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -346,11 +378,14 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
         sampler_cfg,
         rope_mode,
         threads,
+        ctx_cap,
+        chat_mode,
+        template,
         as_json,
     }
 }
 
-fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokenizer) {
+fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokenizer, ChatTemplate) {
     let gguf = GgufFile::load(&opts.path).unwrap_or_else(|err| {
         eprintln!("failed to load GGUF '{}': {err}", opts.path);
         std::process::exit(1);
@@ -359,12 +394,29 @@ fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokeniz
         eprintln!("failed to load tokenizer: {err}");
         std::process::exit(1);
     });
-    let model = load_model_auto(&gguf, CpuBackend::new(opts.threads), opts.rope_mode)
-        .unwrap_or_else(|err| {
-            eprintln!("failed to load model: {err}");
+    let arch = gguf.architecture().unwrap_or("");
+    let tpl_meta = gguf
+        .metadata
+        .get("tokenizer.chat_template")
+        .and_then(|v| v.as_str());
+    let chat_template = match opts.template.as_deref() {
+        Some("auto") | None => ChatTemplate::detect(tpl_meta, arch),
+        Some(name) => ChatTemplate::parse(name).unwrap_or_else(|| {
+            eprintln!("invalid --template '{name}' (use auto|raw|chatml|llama3|zephyr|gemma|phi3)");
             std::process::exit(1);
-        });
-    (model, tokenizer)
+        }),
+    };
+    let model = load_model_auto_with_ctx(
+        &gguf,
+        CpuBackend::new(opts.threads),
+        opts.rope_mode,
+        opts.ctx_cap,
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("failed to load model: {err}");
+        std::process::exit(1);
+    });
+    (model, tokenizer, chat_template)
 }
 
 fn run_speculate(args: &[String]) {
@@ -450,12 +502,12 @@ fn run_speculate(args: &[String]) {
         eprintln!("failed to load target tokenizer: {e}");
         std::process::exit(1);
     });
-    let mut draft = load_model_auto(&draft_gguf, CpuBackend::new(threads), None)
+    let mut draft = load_model_auto_with_ctx(&draft_gguf, CpuBackend::new(threads), None, None)
         .unwrap_or_else(|e| {
             eprintln!("failed to load draft model: {e}");
             std::process::exit(1);
         });
-    let mut target = load_model_auto(&target_gguf, CpuBackend::new(threads), None)
+    let mut target = load_model_auto_with_ctx(&target_gguf, CpuBackend::new(threads), None, None)
         .unwrap_or_else(|e| {
             eprintln!("failed to load target model: {e}");
             std::process::exit(1);
@@ -520,24 +572,31 @@ fn run_speculate(args: &[String]) {
 
 fn run_generate(args: &[String]) {
     let opts = parse_run_args(args, true);
-    let (mut model, tokenizer) = load_model_and_tokenizer(&opts);
-    let prompt_tokens = tokenizer.encode(&opts.prompt, tokenizer.bos_id.is_some());
+    let (mut model, tokenizer, chat_template) = load_model_and_tokenizer(&opts);
+    let stop_ids = tokenizer.stop_token_ids();
+    let effective_prompt = if opts.chat_mode {
+        chat_template.format_messages(&[ChatMessage::user(opts.prompt.clone())])
+    } else {
+        opts.prompt.clone()
+    };
+    let prompt_tokens = tokenizer.encode(&effective_prompt, tokenizer.bos_id.is_some());
     let mut sampler = Sampler::new(opts.sampler_cfg);
 
     let weights_bytes = model.weights_byte_size();
     let weights_mb = weights_bytes as f64 / (1024.0 * 1024.0);
     let mut collected = String::new();
-    if !opts.as_json {
+    if !opts.as_json && !opts.chat_mode {
         print!("{}", opts.prompt);
         let _ = io::stdout().flush();
     }
 
-    match generate_tokens(
+    match generate_tokens_with_control(
         &mut model,
         &mut sampler,
         &prompt_tokens,
         opts.max_tokens,
-        tokenizer.eos_id,
+        &stop_ids,
+        None,
         |tok| {
             let piece = tokenizer.decode_token(tok);
             if opts.as_json {
@@ -585,19 +644,22 @@ fn run_generate(args: &[String]) {
 
 fn run_chat(args: &[String]) {
     let opts = parse_run_args(args, false);
-    let (mut model, tokenizer) = load_model_and_tokenizer(&opts);
+    let (mut model, tokenizer, chat_template) = load_model_and_tokenizer(&opts);
+    let stop_ids = tokenizer.stop_token_ids();
     let mut sampler = Sampler::new(opts.sampler_cfg);
     let weights_mb = model.weights_byte_size() as f64 / (1024.0 * 1024.0);
 
     println!(
-        "Loaded '{}' [{} | ctx {} | {weights_mb:.2} MiB weights in RAM]. Type a prompt or 'exit' to quit.",
+        "Loaded '{}' [{} | ctx {} | template {:?} | {weights_mb:.2} MiB weights in RAM]. Type a prompt or 'exit' to quit.",
         opts.path,
         model.arch_name(),
-        model.config().context_len
+        model.config().context_len,
+        chat_template
     );
 
     let stdin = io::stdin();
     let mut line = String::new();
+    let mut history: Vec<ChatMessage> = Vec::new();
     loop {
         print!("\n> ");
         let _ = io::stdout().flush();
@@ -613,26 +675,42 @@ fn run_chat(args: &[String]) {
             break;
         }
 
-        let prompt_tokens = tokenizer.encode(prompt, tokenizer.bos_id.is_some());
-        print!("{prompt}");
+        let formatted = if opts.chat_mode || chat_template != ChatTemplate::Raw {
+            history.push(ChatMessage::user(prompt.to_string()));
+            chat_template.format_messages(&history)
+        } else {
+            prompt.to_string()
+        };
+        let prompt_tokens = tokenizer.encode(&formatted, tokenizer.bos_id.is_some());
+        if !opts.chat_mode && chat_template == ChatTemplate::Raw {
+            print!("{prompt}");
+        }
         let _ = io::stdout().flush();
 
-        match generate_tokens(
+        let mut reply = String::new();
+        match generate_tokens_with_control(
             &mut model,
             &mut sampler,
             &prompt_tokens,
             opts.max_tokens,
-            tokenizer.eos_id,
+            &stop_ids,
+            None,
             |tok| {
-                print!("{}", tokenizer.decode_token(tok));
+                let piece = tokenizer.decode_token(tok);
+                reply.push_str(&piece);
+                print!("{piece}");
                 let _ = io::stdout().flush();
             },
         ) {
             Ok((_, stats)) => {
+                if opts.chat_mode || chat_template != ChatTemplate::Raw {
+                    history.push(ChatMessage::assistant(reply));
+                }
                 println!(
-                    "\n[{} tok | {:.2} tok/s]",
+                    "\n[{} tok | {:.2} tg t/s | {:.1} pp t/s]",
                     stats.generated_tokens,
-                    stats.tokens_per_sec()
+                    stats.decode_tokens_per_sec(),
+                    stats.prefill_tokens_per_sec()
                 );
             }
             Err(err) => {
@@ -765,18 +843,26 @@ fn run_default_launch() {
 }
 
 fn run_ui(args: &[String]) {
-    let mut port = 8787u16;
-    let mut models_dir = std::path::PathBuf::from("models");
-    let mut open_browser = false;
+    let mut opts = nyrak::server::ServerOptions::default();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--host" => {
+                opts.host = args
+                    .get(i + 1)
+                    .unwrap_or_else(|| {
+                        eprintln!("missing value for --host");
+                        std::process::exit(1);
+                    })
+                    .clone();
+                i += 2;
+            }
             "--port" => {
                 let v = args.get(i + 1).unwrap_or_else(|| {
                     eprintln!("missing value for --port");
                     std::process::exit(1);
                 });
-                port = v.parse().unwrap_or_else(|_| {
+                opts.port = v.parse().unwrap_or_else(|_| {
                     eprintln!("invalid --port: {v}");
                     std::process::exit(1);
                 });
@@ -787,11 +873,37 @@ fn run_ui(args: &[String]) {
                     eprintln!("missing value for --models");
                     std::process::exit(1);
                 });
-                models_dir = std::path::PathBuf::from(v);
+                opts.models_dir = std::path::PathBuf::from(v);
+                i += 2;
+            }
+            "--api-key" => {
+                opts.api_key = Some(
+                    args.get(i + 1)
+                        .unwrap_or_else(|| {
+                            eprintln!("missing value for --api-key");
+                            std::process::exit(1);
+                        })
+                        .clone(),
+                );
+                i += 2;
+            }
+            "-c" | "--ctx" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --ctx");
+                    std::process::exit(1);
+                });
+                opts.max_context_len = Some(
+                    v.parse::<usize>()
+                        .unwrap_or_else(|_| {
+                            eprintln!("invalid --ctx: {v}");
+                            std::process::exit(1);
+                        })
+                        .max(1),
+                );
                 i += 2;
             }
             "--open" => {
-                open_browser = true;
+                opts.open_browser = true;
                 i += 1;
             }
             other => {
@@ -800,8 +912,7 @@ fn run_ui(args: &[String]) {
             }
         }
     }
-    if let Err(err) = nyrak::server::serve_studio_with_options(port, models_dir, false, open_browser)
-    {
+    if let Err(err) = nyrak::server::serve_studio_configured(opts) {
         eprintln!("failed to start Nyrak Studio: {err}");
         std::process::exit(1);
     }

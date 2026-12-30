@@ -29,7 +29,7 @@ pub use deepseek::{
 };
 pub use doctor::{FitVerdict, HostInfo, PreflightReport};
 pub use error::{NyrakError, Result};
-pub use generate::{generate_tokens, GenerationStats};
+pub use generate::{generate_tokens, generate_tokens_with_control, GenerationStats};
 pub use gguf::{GgmlType, GgufFile, GgufTensorInfo, GgufValue};
 pub use gpt::{GptLayerWeights, GptModel, GptWeights};
 pub use llama::{
@@ -41,7 +41,10 @@ pub use quant::{
     Q4KBlock, Q4KMatrix, Q4_0Block, Q4_0Matrix, Q6KBlock, Q6KMatrix, Q8_0Block, Q8_0Matrix,
     Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE, QK_K,
 };
-pub use registry::{is_supported_architecture, load_model_auto, LoadedModel, SUPPORTED_ARCHITECTURES};
+pub use registry::{
+    is_supported_architecture, load_model_auto, load_model_auto_with_ctx, LoadedModel,
+    SUPPORTED_ARCHITECTURES,
+};
 pub use sampler::{Sampler, SamplerConfig};
 pub use speculate::{generate_speculative, SpeculateStats};
 pub use tensor::{Tensor, TensorView, TensorViewMut};

@@ -2,12 +2,13 @@ use crate::adapt::{AdaptationPlan, HostProfile};
 use crate::backend::simd::active_simd_name;
 use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
+use crate::chat::{ChatMessage, ChatRole, ChatTemplate};
 use crate::doctor::{escape_json, HostInfo, PreflightReport};
 use crate::error::{NyrakError, Result};
-use crate::generate::generate_tokens;
+use crate::generate::generate_tokens_with_control;
 use crate::gguf::GgufFile;
 use crate::model::Model;
-use crate::registry::{load_model_auto, LoadedModel};
+use crate::registry::{load_model_auto, load_model_auto_with_ctx, LoadedModel};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::speculate::generate_speculative;
 use crate::tokenizer::Tokenizer;
@@ -16,30 +17,66 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 const STUDIO_HTML: &str = include_str!("ui.html");
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS_CAP: usize = 2048;
 
+/// Server startup configuration supporting loopback or LAN access, API key auth, and context cap.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub host: String,
+    pub port: u16,
+    pub models_dir: PathBuf,
+    pub auto_port: bool,
+    pub open_browser: bool,
+    pub api_key: Option<String>,
+    pub max_context_len: Option<usize>,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8787,
+            models_dir: PathBuf::from("models"),
+            auto_port: false,
+            open_browser: false,
+            api_key: None,
+            max_context_len: None,
+        }
+    }
+}
+
 struct CachedModel {
     filename: String,
     threads: usize,
+    ctx_cap: Option<usize>,
     model: LoadedModel<CpuBackend>,
     tokenizer: Tokenizer,
+    chat_template: ChatTemplate,
+    stop_ids: Vec<usize>,
 }
 
 struct ServerState {
     models_dir: PathBuf,
+    api_key: Option<String>,
+    default_ctx_cap: Option<usize>,
+    cancel_flag: Arc<AtomicBool>,
     cached: Option<CachedModel>,
 }
 
-/// Validates that `filename` resolves strictly to a `.gguf` file directly inside `models_dir`.
+/// Validates that `filename` resolves strictly to a `.gguf` file inside `models_dir`
+/// (supports nested relative forward-slash subfolders for HuggingFace cache layouts).
 ///
-/// Rejects path traversal (`..`), slashes, drive prefixes, and non-GGUF extensions.
+/// Rejects path traversal (`..`), absolute paths, backslashes, drive prefixes, and non-GGUF files.
 pub fn resolve_model_path(models_dir: &Path, filename: &str) -> Result<PathBuf> {
     if filename.is_empty()
-        || filename.contains('/')
+        || filename.starts_with('/')
+        || filename.starts_with('\\')
         || filename.contains('\\')
         || filename.contains("..")
         || filename.contains('\0')
@@ -84,29 +121,56 @@ pub fn serve_studio_with_options(
     auto_port: bool,
     open_browser: bool,
 ) -> Result<()> {
-    if !models_dir.exists() {
-        fs::create_dir_all(&models_dir)?;
+    serve_studio_configured(ServerOptions {
+        port,
+        models_dir,
+        auto_port,
+        open_browser,
+        ..ServerOptions::default()
+    })
+}
+
+/// Starts Nyrak Studio / OpenAI-compatible HTTP server with full `ServerOptions`.
+pub fn serve_studio_configured(opts: ServerOptions) -> Result<()> {
+    if !opts.models_dir.exists() {
+        fs::create_dir_all(&opts.models_dir)?;
     }
-    let models_display = fs::canonicalize(&models_dir)
-        .unwrap_or_else(|_| models_dir.clone())
+    let models_display = fs::canonicalize(&opts.models_dir)
+        .unwrap_or_else(|_| opts.models_dir.clone())
         .display()
         .to_string();
     let models_display = models_display
         .strip_prefix(r"\\?\")
         .unwrap_or(&models_display);
-    let (listener, bound_port) = bind_studio_listener(port, auto_port)?;
-    let url = format!("http://127.0.0.1:{bound_port}/");
-    let host = HostInfo::detect();
+    let (listener, bound_port) = bind_studio_listener(&opts.host, opts.port, opts.auto_port)?;
+    let display_host = if opts.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        opts.host.as_str()
+    };
+    let url = format!("http://{display_host}:{bound_port}/");
+    let host_info = HostInfo::detect();
     let plan = AdaptationPlan::compute(HostProfile::Live, active_simd_name());
 
     println!("Nyrak v{} is running at {url}", env!("CARGO_PKG_VERSION"));
-    println!("  Bound to:     127.0.0.1 only (local & offline)");
+    println!("  Bound to:     {}:{}", opts.host, bound_port);
+    if opts.host == "0.0.0.0" {
+        println!("  LAN access:   enabled (OpenAI API at /v1/chat/completions)");
+        if opts.api_key.is_none() {
+            println!("  WARNING:      no --api-key set! Anyone on your Wi-Fi can access Nyrak.");
+        } else {
+            println!("  Auth:         Bearer API key required on /api/* and /v1/*");
+        }
+    }
+    if let Some(c) = opts.max_context_len {
+        println!("  Context cap:  {c} tokens (-c)");
+    }
     println!("  Models dir:   {models_display}");
     println!(
         "  Host profile: {} ({} threads, {} recommended, {})",
-        plan.tier, host.logical_threads, plan.recommended_threads, plan.simd
+        plan.tier, host_info.logical_threads, plan.recommended_threads, plan.simd
     );
-    if open_browser {
+    if opts.open_browser {
         println!("  Opening your browser automatically...");
         println!("  Tip: drop any .gguf model into the Models dir above, then click Refresh.");
         open_in_browser(&url);
@@ -114,7 +178,10 @@ pub fn serve_studio_with_options(
     println!("  Keep this window open while using Nyrak. Press Ctrl+C to stop.\n");
 
     let mut state = ServerState {
-        models_dir,
+        models_dir: opts.models_dir,
+        api_key: opts.api_key,
+        default_ctx_cap: opts.max_context_len,
+        cancel_flag: Arc::new(AtomicBool::new(false)),
         cached: None,
     };
 
@@ -131,21 +198,21 @@ pub fn serve_studio_with_options(
     Ok(())
 }
 
-fn bind_studio_listener(preferred_port: u16, auto_port: bool) -> Result<(TcpListener, u16)> {
+fn bind_studio_listener(host: &str, preferred_port: u16, auto_port: bool) -> Result<(TcpListener, u16)> {
     if !auto_port {
-        let listener = TcpListener::bind(format!("127.0.0.1:{preferred_port}"))?;
+        let listener = TcpListener::bind(format!("{host}:{preferred_port}"))?;
         return Ok((listener, preferred_port));
     }
     let max_port = preferred_port.saturating_add(32);
     let mut last_err = None;
     for port in preferred_port..=max_port {
-        match TcpListener::bind(format!("127.0.0.1:{port}")) {
+        match TcpListener::bind(format!("{host}:{port}")) {
             Ok(listener) => return Ok((listener, port)),
             Err(err) => last_err = Some(err),
         }
     }
     Err(NyrakError::Io(last_err.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free localhost port found")
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free port found")
     })))
 }
 
@@ -176,6 +243,7 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
     let target = parts[1];
 
     let mut content_length = 0usize;
+    let mut auth_header: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -188,6 +256,8 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
                 content_length = val.trim().parse().unwrap_or(0);
+            } else if name.trim().eq_ignore_ascii_case("authorization") {
+                auth_header = Some(val.trim().to_string());
             }
         }
     }
@@ -211,6 +281,19 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
         None => (target, ""),
     };
     let qparams = parse_query(query);
+
+    if (path.starts_with("/api/") || path.starts_with("/v1/")) && path != "/api/health" {
+        if let Some(expected_key) = &state.api_key {
+            let ok = auth_header
+                .as_deref()
+                .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+                .map(|tok| tok == expected_key)
+                .unwrap_or(false);
+            if !ok {
+                return write_json(&mut writer, 401, "Unauthorized", r#"{"error":"invalid or missing Bearer API key"}"#);
+            }
+        }
+    }
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => write_response(
@@ -245,53 +328,83 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
             let payload = list_models_json(&state.models_dir, host)?;
             write_json(&mut writer, 200, "OK", &payload)
         }
+        ("GET", "/v1/models") => {
+            let mut paths = Vec::new();
+            collect_gguf_files(&state.models_dir, &state.models_dir, 0, &mut paths);
+            paths.sort_by(|a, b| a.0.cmp(&b.0));
+            let items: Vec<String> = paths
+                .into_iter()
+                .map(|(name, _)| {
+                    format!(
+                        "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"nyrak\"}}",
+                        escape_json(&name)
+                    )
+                })
+                .collect();
+            let payload = format!("{{\"object\":\"list\",\"data\":[{}]}}", items.join(","));
+            write_json(&mut writer, 200, "OK", &payload)
+        }
         ("POST", "/api/autotune") => {
             let payload = run_autotune_json();
             write_json(&mut writer, 200, "OK", &payload)
         }
+        ("POST", "/api/stop") => {
+            state.cancel_flag.store(true, Ordering::Relaxed);
+            write_json(&mut writer, 200, "OK", r#"{"status":"stopping"}"#)
+        }
         ("POST", "/api/generate") => handle_generate(&mut writer, state, &body),
         ("POST", "/api/speculate") => handle_speculate(&mut writer, state, &body),
+        ("POST", "/v1/chat/completions") => handle_openai_chat(&mut writer, state, &body),
         ("GET", "/favicon.ico") => write_response(&mut writer, 204, "No Content", "text/plain", &[]),
         _ => write_json(&mut writer, 404, "Not Found", r#"{"error":"route not found"}"#),
     }
 }
 
+fn collect_gguf_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_gguf_files(root, &p, depth + 1, out);
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let name = rel.to_string_lossy().replace('\\', "/");
+                if name.to_ascii_lowercase().ends_with(".gguf") {
+                    out.push((name, p));
+                }
+            }
+        }
+    }
+}
+
 fn list_models_json(models_dir: &Path, host: HostInfo) -> Result<String> {
     let mut entries = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(models_dir) {
-        let mut paths: Vec<(String, PathBuf)> = read_dir
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if p.is_file() {
-                    let name = p.file_name()?.to_str()?.to_owned();
-                    if name.to_ascii_lowercase().ends_with(".gguf") {
-                        return Some((name, p));
-                    }
-                }
-                None
-            })
-            .collect();
-        paths.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut paths = Vec::new();
+    collect_gguf_files(models_dir, models_dir, 0, &mut paths);
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (name, path) in paths {
-            let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            match GgufFile::load_header(&path) {
-                Ok(header) => {
-                    let report = PreflightReport::analyze(&header, host);
-                    entries.push(format!(
-                        "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"error\":null,\"report\":{}}}",
-                        escape_json(&name),
-                        report.to_json()
-                    ));
-                }
-                Err(err) => {
-                    entries.push(format!(
-                        "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"error\":\"{}\",\"report\":null}}",
-                        escape_json(&name),
-                        escape_json(&err.to_string())
-                    ));
-                }
+    for (name, path) in paths {
+        let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match GgufFile::load_header(&path) {
+            Ok(header) => {
+                let report = PreflightReport::analyze(&header, host);
+                entries.push(format!(
+                    "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"error\":null,\"report\":{}}}",
+                    escape_json(&name),
+                    report.to_json()
+                ));
+            }
+            Err(err) => {
+                entries.push(format!(
+                    "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"error\":\"{}\",\"report\":null}}",
+                    escape_json(&name),
+                    escape_json(&err.to_string())
+                ));
             }
         }
     }
@@ -302,21 +415,34 @@ fn ensure_loaded<'a>(
     state: &'a mut ServerState,
     filename: &str,
     threads: usize,
+    ctx_cap: Option<usize>,
 ) -> Result<&'a mut CachedModel> {
+    let effective_ctx = ctx_cap.or(state.default_ctx_cap);
     let needs_reload = match &state.cached {
-        Some(c) => c.filename != filename || c.threads != threads,
+        Some(c) => c.filename != filename || c.threads != threads || c.ctx_cap != effective_ctx,
         None => true,
     };
     if needs_reload {
         let path = resolve_model_path(&state.models_dir, filename)?;
         let gguf = GgufFile::load(&path)?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
-        let model = load_model_auto(&gguf, CpuBackend::new(threads), None)?;
+        let arch = gguf.architecture().unwrap_or("");
+        let tpl_meta = gguf
+            .metadata
+            .get("tokenizer.chat_template")
+            .and_then(|v| v.as_str());
+        let chat_template = ChatTemplate::detect(tpl_meta, arch);
+        let stop_ids = tokenizer.stop_token_ids();
+        let model =
+            load_model_auto_with_ctx(&gguf, CpuBackend::new(threads), None, effective_ctx)?;
         state.cached = Some(CachedModel {
             filename: filename.to_owned(),
             threads,
+            ctx_cap: effective_ctx,
             model,
             tokenizer,
+            chat_template,
+            stop_ids,
         });
     }
     Ok(state.cached.as_mut().expect("cached model just loaded"))
@@ -367,7 +493,14 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
         .unwrap_or(1)
         .clamp(1, host_threads);
 
-    let cached = match ensure_loaded(state, filename, threads) {
+    let ctx_cap = fields
+        .get("ctx")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    cancel_flag.store(false, Ordering::Relaxed);
+
+    let cached = match ensure_loaded(state, filename, threads, ctx_cap) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("{{\"error\":\"{}\"}}", escape_json(&err.to_string()));
@@ -375,9 +508,23 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
         }
     };
 
+    let formatted_prompt = match fields.get("template").map(|s| s.as_str()) {
+        Some("raw") => prompt.clone(),
+        Some("auto") => cached
+            .chat_template
+            .format_messages(&[ChatMessage::user(prompt.clone())]),
+        Some(name) => ChatTemplate::parse(name)
+            .unwrap_or(cached.chat_template)
+            .format_messages(&[ChatMessage::user(prompt.clone())]),
+        None if fields.get("chat").map(|s| s == "true").unwrap_or(false) => cached
+            .chat_template
+            .format_messages(&[ChatMessage::user(prompt.clone())]),
+        None => prompt.clone(),
+    };
+
     let prompt_tokens = cached
         .tokenizer
-        .encode(&prompt, cached.tokenizer.bos_id.is_some());
+        .encode(&formatted_prompt, cached.tokenizer.bos_id.is_some());
     let min_p = fields
         .get("min_p")
         .and_then(|v| v.parse::<f32>().ok())
@@ -420,12 +567,13 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
     );
 
     let mut client_gone = false;
-    let res = generate_tokens(
+    let res = generate_tokens_with_control(
         &mut cached.model,
         &mut sampler,
         &prompt_tokens,
         max_tokens,
-        cached.tokenizer.eos_id,
+        &cached.stop_ids,
+        Some(&cancel_flag),
         |tok| {
             if client_gone {
                 return;
@@ -434,6 +582,7 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
             let data = format!("{{\"text\":\"{}\"}}", escape_json(&piece));
             if write_sse_event(writer, "token", &data).is_err() {
                 client_gone = true;
+                cancel_flag.store(true, Ordering::Relaxed);
             }
         },
     );
@@ -460,6 +609,220 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
         }
     }
     Ok(())
+}
+
+/// Parses OpenAI-style `"messages": [{"role":"user","content":"hi"}, ...]` using zero crates.
+pub fn parse_chat_messages_json(input: &str) -> Vec<ChatMessage> {
+    let mut out = Vec::new();
+    let Some(idx) = input.find("\"messages\"") else {
+        return out;
+    };
+    let rest = &input[idx..];
+    let Some(arr_start) = rest.find('[') else {
+        return out;
+    };
+    let chars: Vec<char> = rest[arr_start + 1..].chars().collect();
+    let mut i = 0usize;
+    let n = chars.len();
+    while i < n {
+        while i < n && (chars[i].is_whitespace() || chars[i] == ',') {
+            i += 1;
+        }
+        if i >= n || chars[i] == ']' {
+            break;
+        }
+        if chars[i] != '{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let obj_start = i;
+        while i < n {
+            if chars[i] == '"' {
+                if let Some((_, next)) = read_json_string(&chars, i) {
+                    i = next;
+                    continue;
+                }
+            }
+            if chars[i] == '{' {
+                depth += 1;
+            } else if chars[i] == '}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let obj_str: String = chars[obj_start..i].iter().collect();
+        let fields = parse_flat_json(&obj_str);
+        if let Some(content) = fields.get("content") {
+            let role = match fields.get("role").map(|s| s.as_str()) {
+                Some("system") => ChatRole::System,
+                Some("assistant") => ChatRole::Assistant,
+                _ => ChatRole::User,
+            };
+            out.push(ChatMessage {
+                role,
+                content: content.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn handle_openai_chat(writer: &mut TcpStream, state: &mut ServerState, body: &[u8]) -> Result<()> {
+    let body_str = std::str::from_utf8(body).map_err(|_| NyrakError::InvalidData {
+        context: "handle_openai_chat",
+        message: "request body is not valid UTF-8".to_string(),
+    })?;
+    let fields = parse_flat_json(body_str);
+    let messages = parse_chat_messages_json(body_str);
+    if messages.is_empty() {
+        return write_json(
+            writer,
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"messages array is required and cannot be empty"}}"#,
+        );
+    }
+
+    let model_name = match fields.get("model").filter(|s| !s.is_empty()) {
+        Some(m) => m.clone(),
+        None => {
+            let mut paths = Vec::new();
+            collect_gguf_files(&state.models_dir, &state.models_dir, 0, &mut paths);
+            paths.sort_by(|a, b| a.0.cmp(&b.0));
+            match paths.first() {
+                Some((n, _)) => n.clone(),
+                None => {
+                    return write_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"message":"no models available"}}"#,
+                    );
+                }
+            }
+        }
+    };
+
+    let stream = fields.get("stream").map(|s| s == "true").unwrap_or(false);
+    let max_tokens = fields
+        .get("max_tokens")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        .clamp(1, MAX_TOKENS_CAP);
+    let temperature = fields
+        .get("temperature")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.7)
+        .clamp(0.0, 2.0);
+    let top_p = fields
+        .get("top_p")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.9)
+        .clamp(0.0, 1.0);
+    let repeat_penalty = fields
+        .get("repeat_penalty")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(1.0, 2.5);
+    let host_threads = HostInfo::detect().logical_threads.max(1);
+    let threads = fields
+        .get("threads")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| AdaptationPlan::compute(HostProfile::Live, active_simd_name()).recommended_threads)
+        .clamp(1, host_threads);
+    let ctx_cap = fields
+        .get("ctx")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    cancel_flag.store(false, Ordering::Relaxed);
+
+    let cached = match ensure_loaded(state, &model_name, threads, ctx_cap) {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("{{\"error\":{{\"message\":\"{}\"}}}}", escape_json(&err.to_string()));
+            return write_json(writer, 400, "Bad Request", &msg);
+        }
+    };
+
+    let prompt = cached.chat_template.format_messages(&messages);
+    let prompt_tokens = cached
+        .tokenizer
+        .encode(&prompt, cached.tokenizer.bos_id.is_some());
+    let mut sampler = Sampler::new(SamplerConfig {
+        temperature,
+        top_p,
+        repeat_penalty,
+        ..SamplerConfig::default()
+    });
+
+    if stream {
+        write_sse_headers(writer)?;
+        let mut client_gone = false;
+        let _ = generate_tokens_with_control(
+            &mut cached.model,
+            &mut sampler,
+            &prompt_tokens,
+            max_tokens,
+            &cached.stop_ids,
+            Some(&cancel_flag),
+            |tok| {
+                if client_gone {
+                    return;
+                }
+                let piece = cached.tokenizer.decode_token(tok);
+                let chunk = format!(
+                    "{{\"id\":\"nyrak-chat\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                    escape_json(&model_name),
+                    escape_json(&piece)
+                );
+                if writer.write_all(format!("data: {chunk}\n\n").as_bytes()).is_err()
+                    || writer.flush().is_err()
+                {
+                    client_gone = true;
+                    cancel_flag.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        let _ = writer.write_all(b"data: [DONE]\n\n");
+        let _ = writer.flush();
+        return Ok(());
+    }
+
+    let mut content = String::new();
+    let res = generate_tokens_with_control(
+        &mut cached.model,
+        &mut sampler,
+        &prompt_tokens,
+        max_tokens,
+        &cached.stop_ids,
+        Some(&cancel_flag),
+        |tok| {
+            content.push_str(&cached.tokenizer.decode_token(tok));
+        },
+    );
+    match res {
+        Ok((_, stats)) => {
+            let payload = format!(
+                "{{\"id\":\"nyrak-chat\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                escape_json(&model_name),
+                escape_json(&content),
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.prompt_tokens + stats.generated_tokens
+            );
+            write_json(writer, 200, "OK", &payload)
+        }
+        Err(err) => {
+            let msg = format!("{{\"error\":{{\"message\":\"{}\"}}}}", escape_json(&err.to_string()));
+            write_json(writer, 500, "Internal Server Error", &msg)
+        }
+    }
 }
 
 fn handle_speculate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8]) -> Result<()> {

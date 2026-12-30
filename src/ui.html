@@ -883,12 +883,23 @@
             <div class="controls-row">
               <div class="control-fields">
                 <div class="field">
+                  <label for="chatMode">Format</label>
+                  <select id="chatMode">
+                    <option value="auto">Auto chat</option>
+                    <option value="raw">Raw text</option>
+                  </select>
+                </div>
+                <div class="field">
                   <label for="maxTokens">Max tokens</label>
-                  <input id="maxTokens" type="number" min="1" max="512" value="64" />
+                  <input id="maxTokens" type="number" min="1" max="512" value="128" />
                 </div>
                 <div class="field">
                   <label for="temperature">Temp</label>
                   <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
+                </div>
+                <div class="field">
+                  <label for="repeatPenalty">Repeat</label>
+                  <input id="repeatPenalty" type="number" min="1" max="2" step="0.05" value="1.1" />
                 </div>
                 <div class="field">
                   <label for="threads">Threads</label>
@@ -1224,11 +1235,14 @@
     $('statTps').textContent = 'running…';
 
     try {
+      const chatFmt = $('chatMode').value;
       await streamSse('/api/generate', {
         model: state.selected,
         prompt,
-        max_tokens: Number($('maxTokens').value) || 64,
+        template: chatFmt,
+        max_tokens: Number($('maxTokens').value) || 128,
         temperature: Number($('temperature').value),
+        repeat_penalty: Number($('repeatPenalty').value) || 1.0,
         threads: Number($('threads').value) || 1,
         seed: Number($('seed').value) || 42,
       }, (ev, data) => {
@@ -1238,7 +1252,9 @@
           gSpan.textContent += data.text;
           out.scrollTop = out.scrollHeight;
         } else if (ev === 'done') {
-          $('statTps').textContent = `${data.tokens_per_sec} tok/s`;
+          const tg = data.tg_tokens_per_sec ?? data.tokens_per_sec;
+          const pp = data.pp_tokens_per_sec ?? 0;
+          $('statTps').textContent = pp > 0 ? `${tg} tg · ${pp} pp` : `${tg} tok/s`;
           $('statTokens').textContent = `${data.generated_tokens} tok · ${data.elapsed_secs.toFixed(2)}s`;
         } else if (ev === 'error') {
           gSpan.textContent += `\n[error: ${data.error}]`;
@@ -1257,6 +1273,7 @@
   });
 
   $('stopBtn').addEventListener('click', () => {
+    fetch('/api/stop', { method: 'POST' }).catch(() => {});
     if (state.controller) state.controller.abort();
   });
 

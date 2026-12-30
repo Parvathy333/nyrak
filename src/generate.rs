@@ -1,6 +1,7 @@
 use crate::error::Result;
 use crate::model::Model;
 use crate::sampler::Sampler;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Summary metrics produced by a generation run (including separate prefill vs decode timing).
@@ -11,6 +12,7 @@ pub struct GenerationStats {
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub elapsed_secs: f64,
+    pub stopped_by_cancel: bool,
 }
 
 impl GenerationStats {
@@ -48,6 +50,39 @@ pub fn generate_tokens<M, F>(
     prompt_tokens: &[usize],
     max_new_tokens: usize,
     eos_id: Option<usize>,
+    on_token: F,
+) -> Result<(Vec<usize>, GenerationStats)>
+where
+    M: Model,
+    F: FnMut(usize),
+{
+    let stop_buf;
+    let stop_ids: &[usize] = match eos_id {
+        Some(id) => {
+            stop_buf = [id];
+            &stop_buf
+        }
+        None => &[],
+    };
+    generate_tokens_with_control(
+        model,
+        sampler,
+        prompt_tokens,
+        max_new_tokens,
+        stop_ids,
+        None,
+        on_token,
+    )
+}
+
+/// Runs generation stopping on any token in `stop_ids` or when `cancel` becomes `true`.
+pub fn generate_tokens_with_control<M, F>(
+    model: &mut M,
+    sampler: &mut Sampler,
+    prompt_tokens: &[usize],
+    max_new_tokens: usize,
+    stop_ids: &[usize],
+    cancel: Option<&AtomicBool>,
     mut on_token: F,
 ) -> Result<(Vec<usize>, GenerationStats)>
 where
@@ -73,6 +108,7 @@ where
                 prefill_secs: 0.0,
                 decode_secs: 0.0,
                 elapsed_secs: total_start.elapsed().as_secs_f64(),
+                stopped_by_cancel: false,
             },
         ));
     }
@@ -85,32 +121,45 @@ where
         });
     }
 
+    let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
+    let mut stopped_by_cancel = false;
+
     // Prefill prompt tokens — skip final norm & LM-head matvec except on the last prompt token.
     let prefill_start = Instant::now();
     let prefill_count = prompt_tokens.len();
     for (pos, &tok) in prompt_tokens.iter().enumerate() {
+        if is_cancelled() {
+            stopped_by_cancel = true;
+            break;
+        }
         let need_logits = pos + 1 == prefill_count;
         model.forward_token_with_logits(tok, pos, need_logits, &mut logits)?;
     }
     let prefill_secs = prefill_start.elapsed().as_secs_f64();
 
     let decode_start = Instant::now();
-    let mut pos = prefill_count;
-    for step in 0..max_new_tokens {
-        let next_tok = sampler.sample_with_history(&logits, &history)?;
-        if eos_id == Some(next_tok) {
-            break;
-        }
-        generated.push(next_tok);
-        history.push(next_tok);
-        on_token(next_tok);
+    if !stopped_by_cancel {
+        let mut pos = prefill_count;
+        for step in 0..max_new_tokens {
+            if is_cancelled() {
+                stopped_by_cancel = true;
+                break;
+            }
+            let next_tok = sampler.sample_with_history(&logits, &history)?;
+            if stop_ids.contains(&next_tok) {
+                break;
+            }
+            generated.push(next_tok);
+            history.push(next_tok);
+            on_token(next_tok);
 
-        // Skip the unused trailing forward pass after the final requested token or context limit.
-        if step + 1 >= max_new_tokens || pos >= context_len {
-            break;
+            // Skip the unused trailing forward pass after the final requested token or context limit.
+            if step + 1 >= max_new_tokens || pos >= context_len {
+                break;
+            }
+            model.forward_token(next_tok, pos, &mut logits)?;
+            pos += 1;
         }
-        model.forward_token(next_tok, pos, &mut logits)?;
-        pos += 1;
     }
     let decode_secs = decode_start.elapsed().as_secs_f64();
 
@@ -123,6 +172,7 @@ where
             prefill_secs,
             decode_secs,
             elapsed_secs: total_start.elapsed().as_secs_f64(),
+            stopped_by_cancel,
         },
     ))
 }

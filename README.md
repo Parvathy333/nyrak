@@ -4,14 +4,14 @@
 
 <p align="center">
   <strong>A tiny, zero-dependency, hardware-aware CPU inference framework for open LLMs and SLMs.</strong><br/>
-  Single ~1.09 MiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
+  Single ~1.15 MiB binary · Offline Web UI + OpenAI API + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
 </p>
 
 <p align="center">
   <a href="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/Parvathy333/nyrak/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Parvathy333/nyrak?color=c9623b" /></a>
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-48%20passed-22c55e" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-52%20passed-22c55e" />
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-38bdf8" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
@@ -98,7 +98,14 @@ Nyrak reads `general.architecture` from GGUF metadata and dispatches automatical
 
 Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-only**, release build, **0 external crates**):
 
-### Matrix-Vector Kernels (`nyrak bench`)
+### Real-World Community Benchmarks (`HP 15s · AMD Ryzen 3 3250U · DDR4-2400 · CPU-only`)
+
+| Model | Workload | Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **`tinyllama-1.1b-chat-v1.0.Q4_0.gguf`** | 64–200 tok | **`14.65 tok/s`** burst / **`14.36 tok/s`** sustained (`4T = 43.1 GF/s`) | Matches `llama.cpp b13810` CPU (`14.64 / 14.84 tok/s`), up from `2.57 tok/s` |
+| **`qwen2.5-1.5b-instruct-q4_0.gguf`** | CPU-only | **`9.24 tok/s`** | Works out of the box with auto `ChatML` framing & multi-stop tokens |
+
+### Matrix-Vector Kernels (`nyrak bench`, Intel Core i3-1215U)
 
 | Shape | FP32 (1T) | Q8_0 (1T) | Q4_0 (1T) | Q8_0 (4T SpinPool) | Q4_0 (4T SpinPool) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -151,7 +158,10 @@ cargo build --release --locked
 ### CLI Reference
 ```bash
 # Launch the offline Web UI (loopback-only at http://127.0.0.1:8787/)
-nyrak ui --port 8787 --models ./models
+nyrak ui --port 8787 --models ./models -c 4096
+
+# Enable phone-over-Wi-Fi + OpenAI-compatible API (/v1/chat/completions, /v1/models)
+nyrak ui --host 0.0.0.0 --port 8787 --models ./models --api-key mysecret -c 4096
 
 # Show host CPU, SIMD kernel, and memory capabilities
 nyrak info
@@ -161,12 +171,12 @@ nyrak inspect path/to/model.gguf
 nyrak doctor  path/to/model.gguf
 nyrak doctor  path/to/model.gguf --json
 
-# Streaming generation (auto-detects architecture, RoPE, and quant)
-nyrak run path/to/model.gguf -p "Once upon a time" -n 60 --temp 0.0 --threads 4
-nyrak run path/to/model.gguf -p "Once upon a time" -n 60 --json
+# Streaming generation (auto-detects architecture, RoPE, quant & chat template)
+nyrak run path/to/model.gguf -p "Hello!" --chat -c 4096 -n 128 --temp 0.7 --repeat-penalty 1.1 --threads 4
+nyrak run path/to/model.gguf -p "Once upon a time" -n 60 --temp 0.0 --threads 4 --json
 
-# Interactive REPL (loads the model once)
-nyrak chat path/to/model.gguf -n 80 --temp 0.7 --threads 4
+# Interactive multi-turn chat REPL (auto chat template + multi-stop tokens)
+nyrak chat path/to/model.gguf -c 4096 -n 128 --temp 0.7 --threads 4
 
 # Exact greedy speculative decoding (draft + target sharing the same tokenizer)
 nyrak speculate draft.gguf target.gguf -p "Once upon a time" -n 60 --gamma 4 --threads 4 --json
@@ -234,7 +244,7 @@ src/
 ├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI entry point
-tests/                        # 48 unit & integration tests across 10 test files
+tests/                        # 52 unit & integration tests across 11 test files
 CONTRIBUTING.md               # Contribution guidelines
 SECURITY.md                   # Local trust boundary & security reporting
 LICENSE                       # MIT License
@@ -258,5 +268,5 @@ LICENSE                       # MIT License
 - Released under the [MIT License](LICENSE).
 
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>48/48 tests passing</strong> · Windows · Linux · macOS
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>52/52 tests passing</strong> · Windows · Linux · macOS
 </p>
