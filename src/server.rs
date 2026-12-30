@@ -73,22 +73,45 @@ pub fn resolve_model_path(models_dir: &Path, filename: &str) -> Result<PathBuf> 
 
 /// Starts the loopback-only (`127.0.0.1`) Nyrak Studio HTTP/SSE server.
 pub fn serve_studio(port: u16, models_dir: PathBuf) -> Result<()> {
+    serve_studio_with_options(port, models_dir, false, false)
+}
+
+/// Starts the loopback-only (`127.0.0.1`) Nyrak Studio server with optional port fallback
+/// and automatic default-browser launch (used when double-clicking the executable).
+pub fn serve_studio_with_options(
+    port: u16,
+    models_dir: PathBuf,
+    auto_port: bool,
+    open_browser: bool,
+) -> Result<()> {
     if !models_dir.exists() {
         fs::create_dir_all(&models_dir)?;
     }
-    let addr = format!("127.0.0.1:{port}");
-    let listener = TcpListener::bind(&addr)?;
+    let models_display = fs::canonicalize(&models_dir)
+        .unwrap_or_else(|_| models_dir.clone())
+        .display()
+        .to_string();
+    let models_display = models_display
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&models_display);
+    let (listener, bound_port) = bind_studio_listener(port, auto_port)?;
+    let url = format!("http://127.0.0.1:{bound_port}/");
     let host = HostInfo::detect();
     let plan = AdaptationPlan::compute(HostProfile::Live, active_simd_name());
 
-    println!("Nyrak Studio running at http://{addr}/");
-    println!("  Bound to:     127.0.0.1 only (loopback, local & offline)");
-    println!("  Models dir:   {}", models_dir.display());
+    println!("Nyrak v{} is running at {url}", env!("CARGO_PKG_VERSION"));
+    println!("  Bound to:     127.0.0.1 only (local & offline)");
+    println!("  Models dir:   {models_display}");
     println!(
         "  Host profile: {} ({} threads, {} recommended, {})",
         plan.tier, host.logical_threads, plan.recommended_threads, plan.simd
     );
-    println!("  Press Ctrl+C to stop.\n");
+    if open_browser {
+        println!("  Opening your browser automatically...");
+        println!("  Tip: drop any .gguf model into the Models dir above, then click Refresh.");
+        open_in_browser(&url);
+    }
+    println!("  Keep this window open while using Nyrak. Press Ctrl+C to stop.\n");
 
     let mut state = ServerState {
         models_dir,
@@ -106,6 +129,35 @@ pub fn serve_studio(port: u16, models_dir: PathBuf) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn bind_studio_listener(preferred_port: u16, auto_port: bool) -> Result<(TcpListener, u16)> {
+    if !auto_port {
+        let listener = TcpListener::bind(format!("127.0.0.1:{preferred_port}"))?;
+        return Ok((listener, preferred_port));
+    }
+    let max_port = preferred_port.saturating_add(32);
+    let mut last_err = None;
+    for port in preferred_port..=max_port {
+        match TcpListener::bind(format!("127.0.0.1:{port}")) {
+            Ok(listener) => return Ok((listener, port)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(NyrakError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free localhost port found")
+    })))
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {

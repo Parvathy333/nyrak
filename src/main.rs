@@ -19,7 +19,7 @@ fn print_usage() {
          \tnyrak run <model.gguf> -p \"prompt\" [options]   Run streaming CPU inference\n\
          \tnyrak speculate <draft> <target> -p \"prompt\"   Exact greedy speculative decoding\n\
          \tnyrak chat <model.gguf> [options]              Interactive prompt loop (loads once)\n\
-         \tnyrak ui [--port 8787] [--models ./models]    Launch local offline Nyrak Studio web UI\n\
+         \tnyrak ui [--port 8787] [--models ./models] [--open]  Launch offline web UI\n\
          \tnyrak autotune                                 Find optimal thread count for this CPU\n\
          \tnyrak bench                                    Run local CPU micro-benchmarks\n\
          \tnyrak help                                     Show this message\n\
@@ -712,9 +712,33 @@ fn run_bench() {
     bench_shape(32000, 2048, 3, mt);
 }
 
+fn default_models_dir_next_to_exe() -> std::path::PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("models")))
+        .unwrap_or_else(|| std::path::PathBuf::from("models"))
+}
+
+fn pause_before_exit() {
+    print!("\nPress Enter to close...");
+    let _ = io::stdout().flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+}
+
+fn run_default_launch() {
+    let models_dir = default_models_dir_next_to_exe();
+    if let Err(err) = nyrak::server::serve_studio_with_options(8787, models_dir, true, true) {
+        eprintln!("failed to start Nyrak Studio: {err}");
+        pause_before_exit();
+        std::process::exit(1);
+    }
+}
+
 fn run_ui(args: &[String]) {
     let mut port = 8787u16;
     let mut models_dir = std::path::PathBuf::from("models");
+    let mut open_browser = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -737,13 +761,18 @@ fn run_ui(args: &[String]) {
                 models_dir = std::path::PathBuf::from(v);
                 i += 2;
             }
+            "--open" => {
+                open_browser = true;
+                i += 1;
+            }
             other => {
                 eprintln!("unknown option: {other}");
                 std::process::exit(1);
             }
         }
     }
-    if let Err(err) = nyrak::server::serve_studio(port, models_dir) {
+    if let Err(err) = nyrak::server::serve_studio_with_options(port, models_dir, false, open_browser)
+    {
         eprintln!("failed to start Nyrak Studio: {err}");
         std::process::exit(1);
     }
@@ -752,7 +781,8 @@ fn run_ui(args: &[String]) {
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
-        None | Some("help") | Some("-h") | Some("--help") => print_usage(),
+        None => run_default_launch(),
+        Some("help") | Some("-h") | Some("--help") => print_usage(),
         Some("info") => run_info(),
         Some("inspect") => match args.get(2) {
             Some(path) => run_inspect(path),

@@ -2,6 +2,11 @@
 
 All notable changes to **Nyrak** are documented in this file.
 
+## [0.2.3] — 2026-12-30
+### Fixed
+- **Double-clicking the downloaded executable now launches Nyrak immediately.** Running `nyrak` with no arguments previously printed CLI help text and closed instantly. It now creates a `models/` folder next to the executable, picks the first open localhost port (`8787..=8819`), opens your default browser automatically to the offline web UI, and stays running with clear status output (pausing on errors instead of flashing closed).
+- Added optional `--open` flag to `nyrak ui`.
+
 ## [0.2.2] — 2026-12-30
 ### Added
 - Cross-platform GitHub Actions CI (`ubuntu-latest`, `windows-latest`, `macos-latest`) testing debug and release builds on every push and pull request.

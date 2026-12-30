@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>A tiny, zero-dependency, hardware-aware CPU inference framework for open LLMs and SLMs.</strong><br/>
-  Single ~816 KiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
+  Single ~885 KiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
 </p>
 
 <p align="center">
@@ -33,13 +33,15 @@ No Python, no PyTorch, no Rust toolchain, and no external API keys required.
 
 | Platform | Binary | Quick Start |
 | :--- | :--- | :--- |
-| **Windows (x86_64)** | [`nyrak-windows-x86_64.exe`](https://github.com/Parvathy333/nyrak/releases/latest) | `.\nyrak-windows-x86_64.exe ui --port 8787 --models .\models` |
-| **Linux (x86_64)** | [`nyrak-linux-x86_64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-linux-x86_64 && ./nyrak-linux-x86_64 ui --port 8787 --models ./models` |
-| **macOS (Apple Silicon)** | [`nyrak-macos-arm64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-macos-arm64 && ./nyrak-macos-arm64 ui --port 8787 --models ./models` |
+| **Windows (x86_64)** | [`nyrak-windows-x86_64.exe`](https://github.com/Parvathy333/nyrak/releases/latest) | **Double-click it** (auto-creates `models\` and opens your browser) |
+| **Linux (x86_64)** | [`nyrak-linux-x86_64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-linux-x86_64 && ./nyrak-linux-x86_64` |
+| **macOS (Apple Silicon)** | [`nyrak-macos-arm64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-macos-arm64 && ./nyrak-macos-arm64` |
 
 1. Download the binary for your OS from **[Releases](https://github.com/Parvathy333/nyrak/releases/latest)**.
-2. Create a `models` folder next to it and place any compatible open-weight **`.gguf`** model inside.
-3. Run the command above and open **http://127.0.0.1:8787/** in your browser.
+2. **Windows:** Double-click `nyrak-windows-x86_64.exe`. It automatically creates a `models` folder next to it, starts offline on an open `127.0.0.1` port (`8787`+), and **opens your browser** *(keep the small terminal window open while using Nyrak)*.
+3. Drop any compatible open-weight **`.gguf`** model into that `models` folder and click **Refresh** in the UI.
+
+> **First run on Windows:** Because open-source release builds are not code-signed yet, Windows SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can verify the binary's integrity against **`SHA256SUMS.txt`** below).
 
 > **Verify downloads (optional):** Every automated release includes **`SHA256SUMS.txt`**.
 > - **Windows PowerShell:** `Get-FileHash .\nyrak-windows-x86_64.exe -Algorithm SHA256`
