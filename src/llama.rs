@@ -10,8 +10,28 @@ pub enum RopeMode {
     /// GGML / Llama2 adjacent-pair rotation: `(x[2i], x[2i+1])`.
     #[default]
     Interleaved,
-    /// Hugging Face / GPT-NeoX half-split rotation: `(x[i], x[i + head_dim/2])`.
+    /// Hugging Face / GPT-NeoX half-split rotation: `(x[i], x[i + rotary_dim/2])`.
     NeoX,
+}
+
+/// FFN gated activation function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FfnActivation {
+    /// `silu(gate) * up` (Llama, Mistral, Qwen, Phi, DeepSeek, Mixtral).
+    #[default]
+    SwiGlu,
+    /// `gelu_tanh(gate) * up` (Gemma, Gemma 2, Gemma 3).
+    GeGlu,
+}
+
+/// MoE router scoring mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoeScoring {
+    /// Softmax over all experts before top-k selection (Mixtral, Qwen2/3-MoE).
+    #[default]
+    Softmax,
+    /// Sigmoid per expert (DeepSeek-V3/R1 auxiliary-loss-free routing).
+    Sigmoid,
 }
 
 /// Matrix weight stored either as contiguous FP32 or compact quantized blocks in RAM.
@@ -76,9 +96,16 @@ impl WeightMatrix {
     }
 
     #[inline]
-    pub fn embedding_lookup<B: Backend>(&self, backend: &B, token_id: usize, out: &mut [f32]) -> Result<()> {
+    pub fn embedding_lookup<B: Backend>(
+        &self,
+        backend: &B,
+        token_id: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
         match self {
-            Self::F32 { data, rows, cols } => backend.embedding_lookup(data, *rows, *cols, token_id, out),
+            Self::F32 { data, rows, cols } => {
+                backend.embedding_lookup(data, *rows, *cols, token_id, out)
+            }
             Self::Q8_0(m) => m.dequantize_row(token_id, out),
             Self::Q4_0(m) => m.dequantize_row(token_id, out),
             Self::Q4K(m) => m.dequantize_row(token_id, out),
@@ -87,7 +114,128 @@ impl WeightMatrix {
     }
 }
 
-/// Per-layer weights for a Llama-style decoder block.
+/// Optional shared expert weights used alongside routed MoE experts (Qwen2-MoE, DeepSeek-V2/V3/R1).
+#[derive(Debug, Clone)]
+pub struct SharedExpertWeights {
+    pub w_gate: WeightMatrix,
+    pub w_up: WeightMatrix,
+    pub w_down: WeightMatrix,
+    /// Optional sigmoid gate vector `[hidden_dim]` (`ffn_gate_inp_shexp.weight` in Qwen2-MoE).
+    pub gate_inp: Option<Vec<f32>>,
+}
+
+impl SharedExpertWeights {
+    pub fn byte_size(&self) -> usize {
+        self.w_gate.byte_size()
+            + self.w_up.byte_size()
+            + self.w_down.byte_size()
+            + self.gate_inp.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+    }
+
+    pub fn ffn_dim(&self) -> usize {
+        self.w_gate.rows()
+    }
+}
+
+/// Sparse Mixture-of-Experts FFN weights (shared by Mixtral, Qwen2/3-MoE, Llama-4 text, DeepSeek2).
+#[derive(Debug, Clone)]
+pub struct MoeFfnWeights {
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub moe_ffn_dim: usize,
+    pub scoring: MoeScoring,
+    pub norm_weights: bool,
+    pub weights_scale: f32,
+    pub router: WeightMatrix,
+    /// Optional routing bias `[num_experts]` (`exp_probs_b.bias`, DeepSeek-V3/R1).
+    pub router_bias: Option<Vec<f32>>,
+    pub w_gate_exps: Vec<WeightMatrix>,
+    pub w_up_exps: Vec<WeightMatrix>,
+    pub w_down_exps: Vec<WeightMatrix>,
+    pub shared: Option<SharedExpertWeights>,
+}
+
+impl MoeFfnWeights {
+    pub fn byte_size(&self) -> usize {
+        self.router.byte_size()
+            + self.router_bias.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self.w_gate_exps.iter().map(|w| w.byte_size()).sum::<usize>()
+            + self.w_up_exps.iter().map(|w| w.byte_size()).sum::<usize>()
+            + self.w_down_exps.iter().map(|w| w.byte_size()).sum::<usize>()
+            + self.shared.as_ref().map(|s| s.byte_size()).unwrap_or(0)
+    }
+}
+
+/// Optional per-layer extensions for Qwen2/3, Gemma1/2/3, Phi-3/4, and MoE models.
+#[derive(Debug, Clone, Default)]
+pub struct LlamaLayerExtras {
+    pub q_bias: Option<Vec<f32>>,
+    pub k_bias: Option<Vec<f32>>,
+    pub v_bias: Option<Vec<f32>>,
+    pub o_bias: Option<Vec<f32>>,
+    /// Per-head RMSNorm weights `[head_dim]` (Qwen3, Gemma3).
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
+    /// Post-attention & post-FFN RMSNorm weights `[hidden_dim]` (Gemma2, Gemma3).
+    pub post_attn_norm: Option<Vec<f32>>,
+    pub post_ffw_norm: Option<Vec<f32>>,
+    /// Optional sliding window size for this specific layer (None = full causal attention).
+    pub sliding_window: Option<usize>,
+    /// Optional per-layer RoPE theta override (Gemma3 local/global layers).
+    pub rope_theta: Option<f32>,
+    /// Optional sparse MoE FFN replacing dense `w_gate`/`w_up`/`w_down`.
+    pub moe: Option<MoeFfnWeights>,
+}
+
+impl LlamaLayerExtras {
+    pub fn byte_size(&self) -> usize {
+        let opt_vec = |o: &Option<Vec<f32>>| o.as_ref().map(|v| v.len() * 4).unwrap_or(0);
+        opt_vec(&self.q_bias)
+            + opt_vec(&self.k_bias)
+            + opt_vec(&self.v_bias)
+            + opt_vec(&self.o_bias)
+            + opt_vec(&self.q_norm)
+            + opt_vec(&self.k_norm)
+            + opt_vec(&self.post_attn_norm)
+            + opt_vec(&self.post_ffw_norm)
+            + self.moe.as_ref().map(|m| m.byte_size()).unwrap_or(0)
+    }
+}
+
+/// Optional model-wide extensions (head dim override, embedding scale, softcapping, GeGLU, etc.).
+#[derive(Debug, Clone)]
+pub struct LlamaModelOptions {
+    /// Explicit per-head dimension when `head_dim != hidden_dim / num_heads` (Gemma2/3, Qwen3).
+    pub head_dim: Option<usize>,
+    /// Number of rotary dimensions per head (None = full `head_dim`, partial RoPE for Phi-3/4).
+    pub rope_dim: Option<usize>,
+    /// Multiplier applied to token embeddings (`sqrt(hidden_dim)` for Gemma1/2/3).
+    pub emb_scale: f32,
+    /// Custom attention dot-product scale (None = `1.0 / sqrt(head_dim)`).
+    pub attn_scale: Option<f32>,
+    /// Optional attention logit softcap `cap * tanh(x / cap)` (Gemma2).
+    pub attn_softcap: Option<f32>,
+    /// Optional final logit softcap `cap * tanh(x / cap)` (Gemma2).
+    pub final_logit_softcap: Option<f32>,
+    /// FFN gated activation (`SwiGlu` or `GeGlu`).
+    pub ffn_activation: FfnActivation,
+}
+
+impl Default for LlamaModelOptions {
+    fn default() -> Self {
+        Self {
+            head_dim: None,
+            rope_dim: None,
+            emb_scale: 1.0,
+            attn_scale: None,
+            attn_softcap: None,
+            final_logit_softcap: None,
+            ffn_activation: FfnActivation::SwiGlu,
+        }
+    }
+}
+
+/// Per-layer weights for a Llama-style / modern decoder block.
 #[derive(Debug, Clone)]
 pub struct LlamaLayerWeights {
     pub attn_norm: Vec<f32>,
@@ -99,6 +247,7 @@ pub struct LlamaLayerWeights {
     pub w_gate: WeightMatrix,
     pub w_up: WeightMatrix,
     pub w_down: WeightMatrix,
+    pub extras: LlamaLayerExtras,
 }
 
 impl LlamaLayerWeights {
@@ -111,10 +260,11 @@ impl LlamaLayerWeights {
             + self.w_gate.byte_size()
             + self.w_up.byte_size()
             + self.w_down.byte_size()
+            + self.extras.byte_size()
     }
 }
 
-/// Complete weights for a Llama-style decoder-only model.
+/// Complete weights for a Llama-family / modern decoder-only model.
 #[derive(Debug, Clone)]
 pub struct LlamaWeights {
     pub token_emb: WeightMatrix,
@@ -143,14 +293,17 @@ struct LlamaState {
     attn_out: Vec<f32>,
     hb: Vec<f32>,
     hb2: Vec<f32>,
+    moe_gate: Vec<f32>,
+    moe_up: Vec<f32>,
+    moe_tmp: Vec<f32>,
+    moe_logits: Vec<f32>,
     scores: Vec<f32>,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
 }
 
 impl LlamaState {
-    fn new(cfg: &ModelConfig) -> Self {
-        let head_dim = cfg.head_dim();
+    fn new(cfg: &ModelConfig, head_dim: usize, max_moe_ffn: usize, max_experts: usize) -> Self {
         let q_dim = cfg.num_heads * head_dim;
         let kv_dim = cfg.num_kv_heads * head_dim;
         let kv_cap = cfg.context_len * kv_dim;
@@ -164,6 +317,10 @@ impl LlamaState {
             attn_out: vec![0.0; q_dim],
             hb: vec![0.0; cfg.ffn_dim],
             hb2: vec![0.0; cfg.ffn_dim],
+            moe_gate: vec![0.0; max_moe_ffn],
+            moe_up: vec![0.0; max_moe_ffn],
+            moe_tmp: vec![0.0; cfg.hidden_dim],
+            moe_logits: vec![0.0; max_experts],
             scores: vec![0.0; cfg.context_len],
             k_cache: vec![vec![0.0; kv_cap]; cfg.num_layers],
             v_cache: vec![vec![0.0; kv_cap]; cfg.num_layers],
@@ -180,7 +337,252 @@ impl LlamaState {
     }
 }
 
-pub(crate) fn load_matrix_from_gguf(gguf: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<WeightMatrix> {
+#[inline]
+pub(crate) fn gelu_tanh_slice(x: &mut [f32]) {
+    const SQRT_2_OVER_PI: f32 = 0.79788456;
+    for v in x.iter_mut() {
+        let t = (SQRT_2_OVER_PI * (*v + 0.044715 * (*v) * (*v) * (*v))).tanh();
+        *v = 0.5 * *v * (1.0 + t);
+    }
+}
+
+#[inline]
+pub(crate) fn apply_activation(x: &mut [f32], activation: FfnActivation, backend: &impl Backend) {
+    match activation {
+        FfnActivation::SwiGlu => backend.silu(x),
+        FfnActivation::GeGlu => gelu_tanh_slice(x),
+    }
+}
+
+#[inline]
+pub(crate) fn softcap_in_place(x: &mut [f32], cap: f32) {
+    let inv = 1.0 / cap;
+    for v in x.iter_mut() {
+        *v = cap * (*v * inv).tanh();
+    }
+}
+
+/// Applies RoPE (interleaved or NeoX half-split) on the first `rope_dim` elements of each head.
+pub(crate) fn apply_rope_with_dim(
+    vec: &mut [f32],
+    pos: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    theta: f32,
+    mode: RopeMode,
+) -> Result<()> {
+    if head_dim == 0 || rope_dim == 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
+        return Err(NyrakError::InvalidData {
+            context: "apply_rope_with_dim",
+            message: format!("invalid rope_dim ({rope_dim}) for head_dim ({head_dim})"),
+        });
+    }
+    if vec.len() % head_dim != 0 {
+        return Err(NyrakError::InvalidData {
+            context: "apply_rope_with_dim",
+            message: format!("vec len ({}) not divisible by head_dim ({head_dim})", vec.len()),
+        });
+    }
+    let pos_f = pos as f32;
+    let half = rope_dim / 2;
+    for head in vec.chunks_exact_mut(head_dim) {
+        match mode {
+            RopeMode::Interleaved => {
+                for i in (0..rope_dim).step_by(2) {
+                    let freq = pos_f / theta.powf(i as f32 / rope_dim as f32);
+                    let (sin, cos) = freq.sin_cos();
+                    let x0 = head[i];
+                    let x1 = head[i + 1];
+                    head[i] = x0 * cos - x1 * sin;
+                    head[i + 1] = x0 * sin + x1 * cos;
+                }
+            }
+            RopeMode::NeoX => {
+                for i in 0..half {
+                    let freq = pos_f / theta.powf((2 * i) as f32 / rope_dim as f32);
+                    let (sin, cos) = freq.sin_cos();
+                    let x0 = head[i];
+                    let x1 = head[i + half];
+                    head[i] = x0 * cos - x1 * sin;
+                    head[i + half] = x0 * sin + x1 * cos;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Causal grouped-query attention supporting custom scale, softcapping, and sliding-window attention.
+#[allow(clippy::too_many_arguments)]
+fn causal_attention_extended(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    softcap: Option<f32>,
+    sliding_window: Option<usize>,
+    scores: &mut [f32],
+    out: &mut [f32],
+) -> Result<()> {
+    let kv_dim = num_kv_heads * head_dim;
+    let kv_group = num_heads / num_kv_heads;
+    let start_pos = match sliding_window {
+        Some(w) if w > 0 && seq_len > w => seq_len - w,
+        _ => 0,
+    };
+
+    for h in 0..num_heads {
+        let q_head = &q[h * head_dim..(h + 1) * head_dim];
+        let kv_h = h / kv_group;
+        let mut max_score = f32::NEG_INFINITY;
+        for t in start_pos..seq_len {
+            let k_head = &k_cache[t * kv_dim + kv_h * head_dim..t * kv_dim + (kv_h + 1) * head_dim];
+            let mut dot = 0.0f32;
+            for i in 0..head_dim {
+                dot += q_head[i] * k_head[i];
+            }
+            let mut s = dot * scale;
+            if let Some(cap) = softcap {
+                s = cap * (s / cap).tanh();
+            }
+            scores[t] = s;
+            if s > max_score {
+                max_score = s;
+            }
+        }
+        let mut sum = 0.0f32;
+        for s in &mut scores[start_pos..seq_len] {
+            let e = (*s - max_score).exp();
+            *s = e;
+            sum += e;
+        }
+        let inv_sum = 1.0 / sum;
+        for s in &mut scores[start_pos..seq_len] {
+            *s *= inv_sum;
+        }
+
+        let out_head = &mut out[h * head_dim..(h + 1) * head_dim];
+        out_head.fill(0.0);
+        for t in start_pos..seq_len {
+            let p = scores[t];
+            let v_head = &v_cache[t * kv_dim + kv_h * head_dim..t * kv_dim + (kv_h + 1) * head_dim];
+            for i in 0..head_dim {
+                out_head[i] += p * v_head[i];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs a sparse Mixture-of-Experts FFN step (shared by `LlamaModel` and `DeepSeek2Model`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_moe_ffn<B: Backend>(
+    backend: &B,
+    moe: &MoeFfnWeights,
+    activation: FfnActivation,
+    x: &[f32],
+    out: &mut [f32],
+    gate_buf: &mut [f32],
+    up_buf: &mut [f32],
+    tmp_buf: &mut [f32],
+    logits_buf: &mut [f32],
+) -> Result<()> {
+    let n_exp = moe.num_experts;
+    let top_k = moe.top_k.min(n_exp);
+    let mdim = moe.moe_ffn_dim;
+    let dim = x.len();
+
+    let logits = &mut logits_buf[..n_exp];
+    moe.router.matvec(backend, x, logits)?;
+
+    // Convert router logits to routing scores (softmax or sigmoid).
+    let mut scores = vec![0.0f32; n_exp];
+    match moe.scoring {
+        MoeScoring::Softmax => {
+            scores.copy_from_slice(logits);
+            backend.softmax(&mut scores)?;
+        }
+        MoeScoring::Sigmoid => {
+            for i in 0..n_exp {
+                scores[i] = 1.0 / (1.0 + (-logits[i]).exp());
+            }
+        }
+    }
+
+    // Apply optional auxiliary-loss-free selection bias (DeepSeek-V3/R1) for top-k ranking only.
+    let mut order: Vec<usize> = (0..n_exp).collect();
+    order.sort_by(|&a, &b| {
+        let sa = scores[a] + moe.router_bias.as_ref().map(|r| r[a]).unwrap_or(0.0);
+        let sb = scores[b] + moe.router_bias.as_ref().map(|r| r[b]).unwrap_or(0.0);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    order.truncate(top_k);
+
+    let mut weight_sum = 0.0f32;
+    for &idx in &order {
+        weight_sum += scores[idx];
+    }
+    let norm_denom = if moe.norm_weights && weight_sum > 0.0 {
+        weight_sum
+    } else {
+        1.0
+    };
+
+    out.fill(0.0);
+    for &idx in &order {
+        let w = (scores[idx] / norm_denom) * moe.weights_scale;
+        let g = &mut gate_buf[..mdim];
+        let u = &mut up_buf[..mdim];
+        moe.w_gate_exps[idx].matvec(backend, x, g)?;
+        moe.w_up_exps[idx].matvec(backend, x, u)?;
+        apply_activation(g, activation, backend);
+        for i in 0..mdim {
+            g[i] *= u[i];
+        }
+        moe.w_down_exps[idx].matvec(backend, g, tmp_buf)?;
+        for i in 0..dim {
+            out[i] += w * tmp_buf[i];
+        }
+    }
+
+    if let Some(sh) = &moe.shared {
+        let sh_dim = sh.ffn_dim();
+        let g = &mut gate_buf[..sh_dim];
+        let u = &mut up_buf[..sh_dim];
+        sh.w_gate.matvec(backend, x, g)?;
+        sh.w_up.matvec(backend, x, u)?;
+        apply_activation(g, activation, backend);
+        for i in 0..sh_dim {
+            g[i] *= u[i];
+        }
+        sh.w_down.matvec(backend, g, tmp_buf)?;
+        let sh_scale = if let Some(gate_vec) = &sh.gate_inp {
+            let mut dot = 0.0f32;
+            for i in 0..dim.min(gate_vec.len()) {
+                dot += gate_vec[i] * x[i];
+            }
+            1.0 / (1.0 + (-dot).exp())
+        } else {
+            1.0
+        };
+        for i in 0..dim {
+            out[i] += sh_scale * tmp_buf[i];
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn load_matrix_from_gguf(
+    gguf: &GgufFile,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<WeightMatrix> {
     let info = gguf.tensor_info(name).ok_or_else(|| NyrakError::InvalidData {
         context: "load_matrix_from_gguf",
         message: format!("missing tensor '{name}'"),
@@ -212,32 +614,118 @@ pub(crate) fn load_matrix_from_gguf(gguf: &GgufFile, name: &str, rows: usize, co
     Ok(WeightMatrix::from_f32(data, rows, cols))
 }
 
-fn apply_rope_neox(vec: &mut [f32], pos: usize, head_dim: usize, theta: f32) -> Result<()> {
-    if head_dim == 0 || head_dim % 2 != 0 || vec.len() % head_dim != 0 {
-        return Err(NyrakError::InvalidData {
-            context: "apply_rope_neox",
-            message: format!("head_dim ({head_dim}) must be even and divide vec len ({})", vec.len()),
-        });
+pub(crate) fn load_optional_vec(gguf: &GgufFile, name: &str) -> Result<Option<Vec<f32>>> {
+    if gguf.tensor_info(name).is_some() {
+        Ok(Some(gguf.read_tensor_as_f32(name)?))
+    } else {
+        Ok(None)
     }
-    let half = head_dim / 2;
-    let pos_f = pos as f32;
-    for head in vec.chunks_exact_mut(head_dim) {
-        for i in 0..half {
-            let freq = pos_f / theta.powf((2 * i) as f32 / head_dim as f32);
-            let (sin, cos) = freq.sin_cos();
-            let x0 = head[i];
-            let x1 = head[i + half];
-            head[i] = x0 * cos - x1 * sin;
-            head[i + half] = x0 * sin + x1 * cos;
-        }
-    }
-    Ok(())
 }
 
-/// Complete Llama-family Transformer runtime parameterized by any `Backend`.
+pub(crate) fn load_moe_layer_from_gguf(
+    gguf: &GgufFile,
+    prefix: &str,
+    layer_idx: usize,
+    hidden_dim: usize,
+    num_experts: usize,
+    top_k: usize,
+    default_scoring: MoeScoring,
+    default_norm: bool,
+) -> Result<MoeFfnWeights> {
+    let gate_exps_name = format!("blk.{layer_idx}.ffn_gate_exps.weight");
+    let up_exps_name = format!("blk.{layer_idx}.ffn_up_exps.weight");
+    let down_exps_name = format!("blk.{layer_idx}.ffn_down_exps.weight");
+    let router_name = format!("blk.{layer_idx}.ffn_gate_inp.weight");
+
+    let gate_info = gguf.tensor_info(&gate_exps_name).ok_or_else(|| NyrakError::InvalidData {
+        context: "load_moe_layer_from_gguf",
+        message: format!("missing tensor '{gate_exps_name}'"),
+    })?;
+    let moe_ffn_dim = gate_info.dims.get(1).copied().ok_or_else(|| NyrakError::InvalidData {
+        context: "load_moe_layer_from_gguf",
+        message: format!("invalid dims {:?} for '{gate_exps_name}'", gate_info.dims),
+    })? as usize;
+
+    let router = load_matrix_from_gguf(gguf, &router_name, num_experts, hidden_dim)?;
+    let router_bias = load_optional_vec(gguf, &format!("blk.{layer_idx}.exp_probs_b.bias"))?;
+    let w_gate_exps =
+        gguf.read_tensor_quantized_slices(&gate_exps_name, num_experts, moe_ffn_dim, hidden_dim)?;
+    let w_up_exps =
+        gguf.read_tensor_quantized_slices(&up_exps_name, num_experts, moe_ffn_dim, hidden_dim)?;
+    let w_down_exps =
+        gguf.read_tensor_quantized_slices(&down_exps_name, num_experts, hidden_dim, moe_ffn_dim)?;
+
+    let weights_scale = gguf
+        .metadata
+        .get(&format!("{prefix}.expert_weights_scale"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1.0);
+    let norm_weights = gguf
+        .metadata
+        .get(&format!("{prefix}.expert_weights_norm"))
+        .and_then(|v| match v {
+            crate::gguf::GgufValue::Bool(b) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(default_norm);
+    let scoring = gguf
+        .metadata
+        .get(&format!("{prefix}.expert_gating_func"))
+        .and_then(|v| v.as_u64())
+        .map(|id| if id == 2 { MoeScoring::Sigmoid } else { MoeScoring::Softmax })
+        .unwrap_or(default_scoring);
+
+    let sh_gate_name = format!("blk.{layer_idx}.ffn_gate_shexp.weight");
+    let shared = if let Some(sh_info) = gguf.tensor_info(&sh_gate_name) {
+        let sh_dim = sh_info.dims.get(1).copied().ok_or_else(|| NyrakError::InvalidData {
+            context: "load_moe_layer_from_gguf",
+            message: format!("invalid dims {:?} for '{sh_gate_name}'", sh_info.dims),
+        })? as usize;
+        Some(SharedExpertWeights {
+            w_gate: load_matrix_from_gguf(gguf, &sh_gate_name, sh_dim, hidden_dim)?,
+            w_up: load_matrix_from_gguf(
+                gguf,
+                &format!("blk.{layer_idx}.ffn_up_shexp.weight"),
+                sh_dim,
+                hidden_dim,
+            )?,
+            w_down: load_matrix_from_gguf(
+                gguf,
+                &format!("blk.{layer_idx}.ffn_down_shexp.weight"),
+                hidden_dim,
+                sh_dim,
+            )?,
+            gate_inp: load_optional_vec(gguf, &format!("blk.{layer_idx}.ffn_gate_inp_shexp.weight"))?,
+        })
+    } else {
+        None
+    };
+
+    Ok(MoeFfnWeights {
+        num_experts,
+        top_k,
+        moe_ffn_dim,
+        scoring,
+        norm_weights,
+        weights_scale,
+        router,
+        router_bias,
+        w_gate_exps,
+        w_up_exps,
+        w_down_exps,
+        shared,
+    })
+}
+
+/// Complete modern decoder-only Transformer runtime parameterized by any `Backend`.
+///
+/// Covers Llama, Mistral, TinyLlama, SmolLM, Qwen2/2.5 (QKV biases), Qwen3 (Q/K RMSNorm),
+/// Gemma/Gemma2/Gemma3 (emb scale, GeGLU, post-norms, softcap, SWA, dual RoPE theta),
+/// Phi-3/4 (fused QKV/gate-up, partial RoPE), and sparse MoE (Mixtral, Qwen2/3-MoE, Llama-4 text).
 pub struct LlamaModel<B: Backend> {
     config: ModelConfig,
     weights: LlamaWeights,
+    options: LlamaModelOptions,
     state: LlamaState,
     backend: B,
     rope_mode: RopeMode,
@@ -245,15 +733,31 @@ pub struct LlamaModel<B: Backend> {
 
 impl<B: Backend> LlamaModel<B> {
     pub fn from_weights(config: ModelConfig, weights: LlamaWeights, backend: B) -> Result<Self> {
+        Self::from_weights_with_options(config, weights, LlamaModelOptions::default(), backend)
+    }
+
+    pub fn from_weights_with_options(
+        config: ModelConfig,
+        weights: LlamaWeights,
+        options: LlamaModelOptions,
+        backend: B,
+    ) -> Result<Self> {
         if config.hidden_dim == 0
             || config.num_heads == 0
             || config.num_kv_heads == 0
-            || config.hidden_dim % config.num_heads != 0
             || config.num_heads % config.num_kv_heads != 0
         {
             return Err(NyrakError::InvalidData {
                 context: "LlamaModel::from_weights",
                 message: "invalid head/hidden dimensions".to_string(),
+            });
+        }
+        let head_dim = options.head_dim.unwrap_or_else(|| config.hidden_dim / config.num_heads);
+        if head_dim == 0 || (options.head_dim.is_none() && config.hidden_dim % config.num_heads != 0)
+        {
+            return Err(NyrakError::InvalidData {
+                context: "LlamaModel::from_weights",
+                message: "invalid head_dim configuration".to_string(),
             });
         }
         if weights.layers.len() != config.num_layers {
@@ -263,10 +767,24 @@ impl<B: Backend> LlamaModel<B> {
                 got: format!("{} layers", weights.layers.len()),
             });
         }
-        let state = LlamaState::new(&config);
+
+        let mut max_moe_ffn = 0usize;
+        let mut max_experts = 0usize;
+        for l in &weights.layers {
+            if let Some(m) = &l.extras.moe {
+                max_moe_ffn = max_moe_ffn.max(m.moe_ffn_dim);
+                if let Some(sh) = &m.shared {
+                    max_moe_ffn = max_moe_ffn.max(sh.ffn_dim());
+                }
+                max_experts = max_experts.max(m.num_experts);
+            }
+        }
+
+        let state = LlamaState::new(&config, head_dim, max_moe_ffn, max_experts);
         Ok(Self {
             config,
             weights,
+            options,
             state,
             backend,
             rope_mode: RopeMode::Interleaved,
@@ -288,19 +806,33 @@ impl<B: Backend> LlamaModel<B> {
         Self::from_gguf_with_prefix(gguf, prefix, backend)
     }
 
-    /// Loads any Llama-family GGUF model using its metadata key prefix (`llama`, `mistral`, `qwen2`, etc.).
+    /// Loads any supported modern decoder GGUF model using its metadata key prefix.
     pub fn from_gguf_with_prefix(gguf: &GgufFile, prefix: &str, backend: B) -> Result<Self> {
-        let get_usize = |suffix: &str| -> Result<usize> {
-            let key = format!("{prefix}.{suffix}");
+        let p = prefix.to_ascii_lowercase();
+        let is_gemma = matches!(p.as_str(), "gemma" | "gemma2" | "gemma3");
+        let is_gemma2 = p == "gemma2";
+        let is_gemma3 = p == "gemma3";
+        let is_phi = matches!(p.as_str(), "phi3" | "phi4");
+        let is_moe_arch = matches!(p.as_str(), "mixtral" | "qwen2moe" | "qwen3moe");
+
+        let get_opt_usize = |suffix: &str| -> Option<usize> {
             gguf.metadata
-                .get(&key)
+                .get(&format!("{prefix}.{suffix}"))
                 .or_else(|| gguf.metadata.get(&format!("llama.{suffix}")))
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
-                .ok_or_else(|| NyrakError::InvalidData {
-                    context: "LlamaModel::from_gguf_with_prefix",
-                    message: format!("missing metadata '{key}'"),
-                })
+        };
+        let get_usize = |suffix: &str| -> Result<usize> {
+            get_opt_usize(suffix).ok_or_else(|| NyrakError::InvalidData {
+                context: "LlamaModel::from_gguf_with_prefix",
+                message: format!("missing metadata '{prefix}.{suffix}'"),
+            })
+        };
+        let get_opt_f32 = |suffix: &str| -> Option<f32> {
+            gguf.metadata
+                .get(&format!("{prefix}.{suffix}"))
+                .or_else(|| gguf.metadata.get(&format!("llama.{suffix}")))
+                .and_then(|v| v.as_f32())
         };
 
         let vocab_size = gguf
@@ -322,23 +854,32 @@ impl<B: Backend> LlamaModel<B> {
 
         let num_layers = get_usize("block_count")?;
         let hidden_dim = get_usize("embedding_length")?;
-        let ffn_dim = get_usize("feed_forward_length")?;
+        let ffn_dim = get_opt_usize("feed_forward_length")
+            .or_else(|| get_opt_usize("expert_feed_forward_length"))
+            .unwrap_or(0);
         let num_heads = get_usize("attention.head_count")?;
-        if hidden_dim == 0 || num_heads == 0 || hidden_dim % num_heads != 0 {
+        if hidden_dim == 0 || num_heads == 0 {
             return Err(NyrakError::InvalidData {
                 context: "LlamaModel::from_gguf_with_prefix",
-                message: format!(
-                    "invalid hidden_dim ({hidden_dim}) / num_heads ({num_heads})"
-                ),
+                message: format!("invalid hidden_dim ({hidden_dim}) / num_heads ({num_heads})"),
             });
         }
-        let num_kv_heads = gguf
-            .metadata
-            .get(&format!("{prefix}.attention.head_count_kv"))
-            .or_else(|| gguf.metadata.get("llama.attention.head_count_kv"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(num_heads);
+        let head_dim_override = get_opt_usize("attention.key_length");
+        let head_dim = match head_dim_override {
+            Some(hd) if hd > 0 => hd,
+            _ => {
+                if hidden_dim % num_heads != 0 {
+                    return Err(NyrakError::InvalidData {
+                        context: "LlamaModel::from_gguf_with_prefix",
+                        message: format!(
+                            "hidden_dim ({hidden_dim}) not divisible by num_heads ({num_heads}) and missing attention.key_length"
+                        ),
+                    });
+                }
+                hidden_dim / num_heads
+            }
+        };
+        let num_kv_heads = get_opt_usize("attention.head_count_kv").unwrap_or(num_heads);
         if num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
             return Err(NyrakError::InvalidData {
                 context: "LlamaModel::from_gguf_with_prefix",
@@ -347,27 +888,29 @@ impl<B: Backend> LlamaModel<B> {
                 ),
             });
         }
-        let context_len = gguf
-            .metadata
-            .get(&format!("{prefix}.context_length"))
-            .or_else(|| gguf.metadata.get("llama.context_length"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(2048);
-        let norm_eps = gguf
-            .metadata
-            .get(&format!("{prefix}.attention.layer_norm_rms_epsilon"))
-            .or_else(|| gguf.metadata.get("llama.attention.layer_norm_rms_epsilon"))
-            .and_then(|v| v.as_f32())
-            .unwrap_or(1e-5);
-        let rope_theta = gguf
-            .metadata
-            .get(&format!("{prefix}.rope.freq_base"))
-            .or_else(|| gguf.metadata.get("llama.rope.freq_base"))
-            .and_then(|v| v.as_f32())
-            .unwrap_or(10_000.0);
 
-        let head_dim = hidden_dim / num_heads;
+        let context_len = get_opt_usize("context_length").unwrap_or(2048);
+        let norm_eps = get_opt_f32("attention.layer_norm_rms_epsilon")
+            .unwrap_or(if is_gemma { 1e-6 } else { 1e-5 });
+        let rope_theta = get_opt_f32("rope.freq_base").unwrap_or(if is_gemma3 {
+            1_000_000.0
+        } else {
+            10_000.0
+        });
+        let rope_local_theta = get_opt_f32("rope.local_freq_base").or(if is_gemma3 {
+            Some(10_000.0)
+        } else {
+            None
+        });
+        let rope_dim = get_opt_usize("rope.dimension_count").filter(|&d| d > 0 && d < head_dim);
+        let sliding_window = get_opt_usize("attention.sliding_window").filter(|&w| w > 0);
+        let attn_softcap = get_opt_f32("attn_logit_softcapping").filter(|&c| c > 0.0);
+        let final_logit_softcap = get_opt_f32("final_logit_softcapping").filter(|&c| c > 0.0);
+        let query_pre_attn_scalar = get_opt_f32("attention.query_pre_attn_scalar").filter(|&v| v > 0.0);
+
+        let num_experts = get_opt_usize("expert_count").unwrap_or(0);
+        let top_k = get_opt_usize("expert_used_count").unwrap_or(2).max(1);
+
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
 
@@ -384,21 +927,162 @@ impl<B: Backend> LlamaModel<B> {
 
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
+            let attn_norm = gguf.read_tensor_as_f32(&format!("blk.{i}.attn_norm.weight"))?;
+            let ffn_norm = gguf.read_tensor_as_f32(&format!("blk.{i}.ffn_norm.weight"))?;
+
+            // Q/K/V weights: separate tensors OR fused `blk.i.attn_qkv.weight` (Phi-3/4).
+            let qkv_name = format!("blk.{i}.attn_qkv.weight");
+            let (wq, wk, wv, q_bias, k_bias, v_bias) =
+                if gguf.tensor_info(&format!("blk.{i}.attn_q.weight")).is_some() {
+                    (
+                        load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_q.weight"), q_dim, hidden_dim)?,
+                        load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_k.weight"), kv_dim, hidden_dim)?,
+                        load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_v.weight"), kv_dim, hidden_dim)?,
+                        load_optional_vec(gguf, &format!("blk.{i}.attn_q.bias"))?,
+                        load_optional_vec(gguf, &format!("blk.{i}.attn_k.bias"))?,
+                        load_optional_vec(gguf, &format!("blk.{i}.attn_v.bias"))?,
+                    )
+                } else if gguf.tensor_info(&qkv_name).is_some() {
+                    let total_qkv = q_dim + 2 * kv_dim;
+                    let wq = gguf.read_tensor_row_slice(&qkv_name, total_qkv, hidden_dim, 0, q_dim)?;
+                    let wk = gguf.read_tensor_row_slice(&qkv_name, total_qkv, hidden_dim, q_dim, kv_dim)?;
+                    let wv = gguf.read_tensor_row_slice(
+                        &qkv_name,
+                        total_qkv,
+                        hidden_dim,
+                        q_dim + kv_dim,
+                        kv_dim,
+                    )?;
+                    let fused_bias = load_optional_vec(gguf, &format!("blk.{i}.attn_qkv.bias"))?;
+                    let (qb, kb, vb) = if let Some(b) = fused_bias {
+                        if b.len() != total_qkv {
+                            return Err(NyrakError::ShapeMismatch {
+                                context: "LlamaModel::from_gguf_with_prefix",
+                                expected: format!("attn_qkv.bias len {total_qkv}"),
+                                got: format!("len {}", b.len()),
+                            });
+                        }
+                        (
+                            Some(b[0..q_dim].to_vec()),
+                            Some(b[q_dim..q_dim + kv_dim].to_vec()),
+                            Some(b[q_dim + kv_dim..].to_vec()),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                    (wq, wk, wv, qb, kb, vb)
+                } else {
+                    return Err(NyrakError::InvalidData {
+                        context: "LlamaModel::from_gguf_with_prefix",
+                        message: format!("missing attention Q/K/V or attn_qkv tensors for layer {i}"),
+                    });
+                };
+
+            let wo = load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_output.weight"), hidden_dim, q_dim)?;
+            let o_bias = load_optional_vec(gguf, &format!("blk.{i}.attn_output.bias"))?;
+            let q_norm = load_optional_vec(gguf, &format!("blk.{i}.attn_q_norm.weight"))?;
+            let k_norm = load_optional_vec(gguf, &format!("blk.{i}.attn_k_norm.weight"))?;
+            let post_attn_norm = load_optional_vec(gguf, &format!("blk.{i}.post_attention_norm.weight"))?;
+            let post_ffw_norm = load_optional_vec(gguf, &format!("blk.{i}.post_ffw_norm.weight"))?;
+
+            // Check if this layer is MoE (`ffn_gate_exps.weight` exists) or dense.
+            let is_layer_moe = num_experts > 0
+                && gguf.tensor_info(&format!("blk.{i}.ffn_gate_exps.weight")).is_some();
+
+            let (w_gate, w_up, w_down, moe) = if is_layer_moe {
+                let moe_w = load_moe_layer_from_gguf(
+                    gguf,
+                    prefix,
+                    i,
+                    hidden_dim,
+                    num_experts,
+                    top_k,
+                    MoeScoring::Softmax,
+                    true,
+                )?;
+                let empty = WeightMatrix::from_f32(Vec::new(), 0, 0);
+                (empty.clone(), empty.clone(), empty, Some(moe_w))
+            } else {
+                let up_name = format!("blk.{i}.ffn_up.weight");
+                let gate_name = format!("blk.{i}.ffn_gate.weight");
+                let (wg, wu) = if gguf.tensor_info(&gate_name).is_some() {
+                    (
+                        load_matrix_from_gguf(gguf, &gate_name, ffn_dim, hidden_dim)?,
+                        load_matrix_from_gguf(gguf, &up_name, ffn_dim, hidden_dim)?,
+                    )
+                } else {
+                    // Fused Phi-3/4 `ffn_up.weight` of shape `[2 * ffn_dim, hidden_dim]`: [gate, up].
+                    let total_up = 2 * ffn_dim;
+                    (
+                        gguf.read_tensor_row_slice(&up_name, total_up, hidden_dim, 0, ffn_dim)?,
+                        gguf.read_tensor_row_slice(&up_name, total_up, hidden_dim, ffn_dim, ffn_dim)?,
+                    )
+                };
+                let wd = load_matrix_from_gguf(
+                    gguf,
+                    &format!("blk.{i}.ffn_down.weight"),
+                    hidden_dim,
+                    ffn_dim,
+                )?;
+                (wg, wu, wd, None)
+            };
+
+            // Sliding window assignment: Gemma2 alternates every layer; Gemma3 uses 5 local : 1 global.
+            let layer_swa = if let Some(w) = sliding_window {
+                if is_gemma2 {
+                    if i % 2 == 0 { Some(w) } else { None }
+                } else if is_gemma3 {
+                    if (i + 1) % 6 == 0 { None } else { Some(w) }
+                } else {
+                    Some(w)
+                }
+            } else {
+                None
+            };
+            let layer_rope_theta = if is_gemma3 && layer_swa.is_some() {
+                rope_local_theta
+            } else {
+                None
+            };
+
             layers.push(LlamaLayerWeights {
-                attn_norm: gguf.read_tensor_as_f32(&format!("blk.{i}.attn_norm.weight"))?,
-                wq: load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_q.weight"), q_dim, hidden_dim)?,
-                wk: load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_k.weight"), kv_dim, hidden_dim)?,
-                wv: load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_v.weight"), kv_dim, hidden_dim)?,
-                wo: load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_output.weight"), hidden_dim, q_dim)?,
-                ffn_norm: gguf.read_tensor_as_f32(&format!("blk.{i}.ffn_norm.weight"))?,
-                w_gate: load_matrix_from_gguf(gguf, &format!("blk.{i}.ffn_gate.weight"), ffn_dim, hidden_dim)?,
-                w_up: load_matrix_from_gguf(gguf, &format!("blk.{i}.ffn_up.weight"), ffn_dim, hidden_dim)?,
-                w_down: load_matrix_from_gguf(gguf, &format!("blk.{i}.ffn_down.weight"), hidden_dim, ffn_dim)?,
+                attn_norm,
+                wq,
+                wk,
+                wv,
+                wo,
+                ffn_norm,
+                w_gate,
+                w_up,
+                w_down,
+                extras: LlamaLayerExtras {
+                    q_bias,
+                    k_bias,
+                    v_bias,
+                    o_bias,
+                    q_norm,
+                    k_norm,
+                    post_attn_norm,
+                    post_ffw_norm,
+                    sliding_window: layer_swa,
+                    rope_theta: layer_rope_theta,
+                    moe,
+                },
             });
         }
 
+        let arch = if is_gemma {
+            Architecture::Gemma
+        } else if is_phi {
+            Architecture::Phi
+        } else if is_moe_arch || layers.iter().any(|l| l.extras.moe.is_some()) {
+            Architecture::Moe
+        } else {
+            Architecture::Llama
+        };
+
         let config = ModelConfig {
-            architecture: Architecture::Llama,
+            architecture: arch,
             vocab_size,
             context_len,
             num_layers,
@@ -410,13 +1094,26 @@ impl<B: Backend> LlamaModel<B> {
             rope_theta,
             tie_embeddings,
         };
+        let options = LlamaModelOptions {
+            head_dim: Some(head_dim),
+            rope_dim,
+            emb_scale: if is_gemma { (hidden_dim as f32).sqrt() } else { 1.0 },
+            attn_scale: query_pre_attn_scalar.map(|s| 1.0 / s.sqrt()),
+            attn_softcap,
+            final_logit_softcap,
+            ffn_activation: if is_gemma {
+                FfnActivation::GeGlu
+            } else {
+                FfnActivation::SwiGlu
+            },
+        };
         let weights = LlamaWeights {
             token_emb,
             layers,
             output_norm,
             output,
         };
-        Self::from_weights(config, weights, backend)
+        Self::from_weights_with_options(config, weights, options, backend)
     }
 
     pub fn backend(&self) -> &B {
@@ -461,15 +1158,25 @@ impl<B: Backend> Model for LlamaModel<B> {
 
         let dim = self.config.hidden_dim;
         let ffn_dim = self.config.ffn_dim;
-        let head_dim = self.config.head_dim();
+        let head_dim = self.options.head_dim.unwrap_or_else(|| self.config.head_dim());
+        let rope_dim = self.options.rope_dim.unwrap_or(head_dim);
         let kv_dim = self.config.num_kv_heads * head_dim;
+        let attn_scale = self.options.attn_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
         let seq_len = pos + 1;
 
         self.weights
             .token_emb
             .embedding_lookup(&self.backend, token_id, &mut self.state.x)?;
+        if self.options.emb_scale != 1.0 {
+            let s = self.options.emb_scale;
+            for v in &mut self.state.x {
+                *v *= s;
+            }
+        }
 
         for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
+            let ex = &layer.extras;
+
             self.backend.rmsnorm(
                 &self.state.x,
                 &layer.attn_norm,
@@ -481,15 +1188,45 @@ impl<B: Backend> Model for LlamaModel<B> {
             layer.wk.matvec(&self.backend, &self.state.xb, &mut self.state.k)?;
             layer.wv.matvec(&self.backend, &self.state.xb, &mut self.state.v)?;
 
-            match self.rope_mode {
-                RopeMode::Interleaved => {
-                    self.backend.rope(&mut self.state.q, pos, head_dim, self.config.rope_theta)?;
-                    self.backend.rope(&mut self.state.k, pos, head_dim, self.config.rope_theta)?;
+            if let Some(b) = &ex.q_bias {
+                for (q, &bv) in self.state.q.iter_mut().zip(b.iter()) {
+                    *q += bv;
                 }
-                RopeMode::NeoX => {
-                    apply_rope_neox(&mut self.state.q, pos, head_dim, self.config.rope_theta)?;
-                    apply_rope_neox(&mut self.state.k, pos, head_dim, self.config.rope_theta)?;
+            }
+            if let Some(b) = &ex.k_bias {
+                for (k, &bv) in self.state.k.iter_mut().zip(b.iter()) {
+                    *k += bv;
                 }
+            }
+            if let Some(b) = &ex.v_bias {
+                for (v, &bv) in self.state.v.iter_mut().zip(b.iter()) {
+                    *v += bv;
+                }
+            }
+
+            // Optional per-head Q/K RMSNorm (Qwen3, Gemma3).
+            if let Some(qn) = &ex.q_norm {
+                let mut tmp = vec![0.0f32; head_dim];
+                for head in self.state.q.chunks_exact_mut(head_dim) {
+                    self.backend.rmsnorm(head, qn, self.config.norm_eps, &mut tmp)?;
+                    head.copy_from_slice(&tmp);
+                }
+            }
+            if let Some(kn) = &ex.k_norm {
+                let mut tmp = vec![0.0f32; head_dim];
+                for head in self.state.k.chunks_exact_mut(head_dim) {
+                    self.backend.rmsnorm(head, kn, self.config.norm_eps, &mut tmp)?;
+                    head.copy_from_slice(&tmp);
+                }
+            }
+
+            let theta = ex.rope_theta.unwrap_or(self.config.rope_theta);
+            if rope_dim == head_dim && self.rope_mode == RopeMode::Interleaved {
+                self.backend.rope(&mut self.state.q, pos, head_dim, theta)?;
+                self.backend.rope(&mut self.state.k, pos, head_dim, theta)?;
+            } else {
+                apply_rope_with_dim(&mut self.state.q, pos, head_dim, rope_dim, theta, self.rope_mode)?;
+                apply_rope_with_dim(&mut self.state.k, pos, head_dim, rope_dim, theta, self.rope_mode)?;
             }
 
             let cache_offset = pos * kv_dim;
@@ -498,19 +1235,49 @@ impl<B: Backend> Model for LlamaModel<B> {
             self.state.v_cache[layer_idx][cache_offset..cache_offset + kv_dim]
                 .copy_from_slice(&self.state.v);
 
-            self.backend.causal_attention_step(
-                &self.state.q,
-                &self.state.k_cache[layer_idx],
-                &self.state.v_cache[layer_idx],
-                seq_len,
-                self.config.num_heads,
-                self.config.num_kv_heads,
-                head_dim,
-                &mut self.state.scores,
-                &mut self.state.attn_out,
-            )?;
+            if self.options.attn_scale.is_none()
+                && self.options.attn_softcap.is_none()
+                && ex.sliding_window.is_none()
+            {
+                self.backend.causal_attention_step(
+                    &self.state.q,
+                    &self.state.k_cache[layer_idx],
+                    &self.state.v_cache[layer_idx],
+                    seq_len,
+                    self.config.num_heads,
+                    self.config.num_kv_heads,
+                    head_dim,
+                    &mut self.state.scores,
+                    &mut self.state.attn_out,
+                )?;
+            } else {
+                causal_attention_extended(
+                    &self.state.q,
+                    &self.state.k_cache[layer_idx],
+                    &self.state.v_cache[layer_idx],
+                    seq_len,
+                    self.config.num_heads,
+                    self.config.num_kv_heads,
+                    head_dim,
+                    attn_scale,
+                    self.options.attn_softcap,
+                    ex.sliding_window,
+                    &mut self.state.scores,
+                    &mut self.state.attn_out,
+                )?;
+            }
 
             layer.wo.matvec(&self.backend, &self.state.attn_out, &mut self.state.xb2)?;
+            if let Some(b) = &ex.o_bias {
+                for (o, &bv) in self.state.xb2.iter_mut().zip(b.iter()) {
+                    *o += bv;
+                }
+            }
+            if let Some(pan) = &ex.post_attn_norm {
+                let mut normed = vec![0.0f32; dim];
+                self.backend.rmsnorm(&self.state.xb2, pan, self.config.norm_eps, &mut normed)?;
+                self.state.xb2.copy_from_slice(&normed);
+            }
             for i in 0..dim {
                 self.state.x[i] += self.state.xb2[i];
             }
@@ -522,14 +1289,33 @@ impl<B: Backend> Model for LlamaModel<B> {
                 &mut self.state.xb,
             )?;
 
-            layer.w_gate.matvec(&self.backend, &self.state.xb, &mut self.state.hb)?;
-            layer.w_up.matvec(&self.backend, &self.state.xb, &mut self.state.hb2)?;
-            self.backend.silu(&mut self.state.hb);
-            for i in 0..ffn_dim {
-                self.state.hb[i] *= self.state.hb2[i];
+            if let Some(moe) = &ex.moe {
+                run_moe_ffn(
+                    &self.backend,
+                    moe,
+                    self.options.ffn_activation,
+                    &self.state.xb,
+                    &mut self.state.xb2,
+                    &mut self.state.moe_gate,
+                    &mut self.state.moe_up,
+                    &mut self.state.moe_tmp,
+                    &mut self.state.moe_logits,
+                )?;
+            } else {
+                layer.w_gate.matvec(&self.backend, &self.state.xb, &mut self.state.hb)?;
+                layer.w_up.matvec(&self.backend, &self.state.xb, &mut self.state.hb2)?;
+                apply_activation(&mut self.state.hb, self.options.ffn_activation, &self.backend);
+                for i in 0..ffn_dim {
+                    self.state.hb[i] *= self.state.hb2[i];
+                }
+                layer.w_down.matvec(&self.backend, &self.state.hb, &mut self.state.xb2)?;
             }
 
-            layer.w_down.matvec(&self.backend, &self.state.hb, &mut self.state.xb2)?;
+            if let Some(pfn) = &ex.post_ffw_norm {
+                let mut normed = vec![0.0f32; dim];
+                self.backend.rmsnorm(&self.state.xb2, pfn, self.config.norm_eps, &mut normed)?;
+                self.state.xb2.copy_from_slice(&normed);
+            }
             for i in 0..dim {
                 self.state.x[i] += self.state.xb2[i];
             }
@@ -551,6 +1337,9 @@ impl<B: Backend> Model for LlamaModel<B> {
             self.weights.output.as_ref().unwrap_or(&self.weights.token_emb)
         };
         out_weights.matvec(&self.backend, &self.state.xb, out_logits)?;
+        if let Some(cap) = self.options.final_logit_softcap {
+            softcap_in_place(out_logits, cap);
+        }
 
         Ok(())
     }

@@ -4,14 +4,14 @@
 
 <p align="center">
   <strong>A tiny, zero-dependency, hardware-aware CPU inference framework for open LLMs and SLMs.</strong><br/>
-  Single ~885 KiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
+  Single ~1.05 MiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
 </p>
 
 <p align="center">
   <a href="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/Parvathy333/nyrak/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Parvathy333/nyrak?color=c9623b" /></a>
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-37%20passed-22c55e" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-44%20passed-22c55e" />
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-38bdf8" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
@@ -75,15 +75,22 @@ Most inference engines either pull in large dependency trees or crash with out-o
 
 Nyrak reads `general.architecture` from GGUF metadata and dispatches automatically with zero manual flags.
 
-| Category | Supported | Notes |
+| Category | Supported GGUF Identifiers | Key Architecture Features |
 | :--- | :--- | :--- |
-| **Llama-family** | `llama`, `mistral`, `tinyllama`, `smollm`, `qwen2`, `qwen3` | RMSNorm, SwiGLU, GQA, KV cache, auto-selected `interleaved` or `neox` RoPE |
+| **Llama / Mistral / SmolLM** | `llama`, `mistral`, `tinyllama`, `smollm`, `llama4` *(text)* | RMSNorm, SwiGLU, GQA, KV cache, optional SWA & MoE |
+| **Qwen 2 / 2.5 / 3** | `qwen2`, `qwen2.5`, `qwen3` | NeoX RoPE, Q/K/V/O **biases** (`Qwen2`), per-head **Q/K RMSNorm** & custom `head_dim` (`Qwen3`) |
+| **Google Gemma 1 / 2 / 3** | `gemma`, `gemma2`, `gemma3` *(text)* | `sqrt(dim)` emb scale, **GeGLU**, post-attn/post-FFN norms, **softcapping** (`Gemma2`), alternating **SWA**, Q/K norm & dual RoPE theta (`Gemma3`) |
+| **Microsoft Phi-3 / Phi-4** | `phi3`, `phi4` | Fused `attn_qkv` + fused `[gate, up]` `ffn_up` slicing, **partial RoPE** (`rope.dimension_count`) |
+| **Sparse MoE** | `mixtral`, `qwen2moe`, `qwen3moe` *(+ MoE layers in Llama-4/DeepSeek)* | Top-k softmax/sigmoid routing, 3D quantized `ffn_*_exps` slices, optional **shared experts** + `exp_probs_b` bias |
+| **DeepSeek-V2 / V3 / R1** | `deepseek2` | **Multi-head Latent Attention (MLA)** with compact latent KV cache, leading dense blocks, MoE + auxiliary-loss-free routing |
 | **GPT-family** | `gpt2`, `gpt` | LayerNorm (weight + bias), learned positional embeddings, combined QKV, exact `erf` GELU |
-| **Direct quantized RAM** | `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K` | Kept compressed in RAM with dedicated `AVX2+FMA` integer kernels *(see scope note below)* |
+| **Direct quantized RAM** | `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K` | Kept compressed in RAM (including 3D MoE experts!) with `AVX2+FMA` integer kernels |
 | **Decoded on load** | `F32`, `F16`, `Q5_0`, `Q5_1` | Validated and expanded to `F32` cleanly |
-| **Tokenizers** | `SentencePiece`, `GPT-2 ByteLevel BPE` | Pure-Rust BPE from `tokenizer.ggml.*` metadata with byte fallback |
+| **Tokenizers** | `SentencePiece`, `GPT-2 ByteLevel BPE` | Respects explicit `tokenizer.ggml.model` (`llama`/`gemma` vs `gpt2`) |
 
-> **Scope honesty:** Nyrak runs **open-weight `.gguf` models** locally on CPU (it does not run closed paid APIs like GPT-5/Claude, and does not have a CUDA/Vulkan backend yet). `Q4_K` and `Q6_K` kernels are verified by unit tests against scalar reference math and have **not yet been validated on-disk against large `Q4_K_M` checkpoints** locally — community testing and issue reports are very welcome!
+> **Honest verification status:** `stories15M-q4_0/q8_0` and `TinyLlama` have been run on real `.gguf` files on disk. The newer families (**Qwen2/3, Gemma 1/2/3, Phi-3/4, Mixtral/Qwen-MoE, DeepSeek2 MLA**) and `Q4_K`/`Q6_K` kernels are verified via **44 automated unit & synthetic-GGUF end-to-end tests** — real large-checkpoint testing on stronger hardware is welcome via [Issues](https://github.com/Parvathy333/nyrak/issues/new/choose)!
+>
+> **Scope honesty:** Nyrak runs **text-only open-weight `.gguf` models** locally on CPU (no CUDA/Vulkan/Metal GPU backend, no closed paid APIs, no vision/audio `mmproj` encoders, and no non-Transformer SSM/Mamba layers yet).
 
 ---
 
@@ -215,7 +222,8 @@ src/
 ├── gguf.rs                   # Streaming GGUF v2/v3 parser (F32/F16/Q8_0/Q4_0/Q5_0/Q5_1/Q4_K/Q6_K)
 ├── tokenizer.rs              # SentencePiece + GPT-2 ByteLevel BPE tokenizer
 ├── sampler.rs                # Greedy, temperature, top-k, top-p + NaN guards + xorshift64 PRNG
-├── llama.rs                  # Llama-family runtime + KV cache + interleaved/NeoX RoPE
+├── deepseek.rs               # DeepSeek-V2/V3/R1 MLA + dense/MoE runtime
+├── llama.rs                  # Unified modern decoder (Llama/Qwen2-3/Gemma1-3/Phi3-4/MoE)
 ├── gpt.rs                    # GPT-family runtime + LayerNorm + learned pos + exact GELU
 ├── registry.rs               # Auto-adapting GGUF architecture dispatcher
 ├── generate.rs               # Streaming generation loop (skips prefill LM head & trailing step)
@@ -225,7 +233,7 @@ src/
 ├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI entry point
-tests/                        # 37 unit & integration tests across 8 test files
+tests/                        # 44 unit & integration tests across 9 test files
 CONTRIBUTING.md               # Contribution guidelines
 SECURITY.md                   # Local trust boundary & security reporting
 LICENSE                       # MIT License
@@ -249,5 +257,5 @@ LICENSE                       # MIT License
 - Released under the [MIT License](LICENSE).
 
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>37/37 tests passing</strong> · Windows · Linux · macOS
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>44/44 tests passing</strong> · Windows · Linux · macOS
 </p>

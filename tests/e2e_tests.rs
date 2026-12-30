@@ -85,6 +85,7 @@ fn llama_model_forward_and_generate_tokens() {
             w_gate: WeightMatrix::from_f32(det(cfg.ffn_dim * cfg.hidden_dim, s + 0.8), cfg.ffn_dim, cfg.hidden_dim),
             w_up: WeightMatrix::from_f32(det(cfg.ffn_dim * cfg.hidden_dim, s + 1.0), cfg.ffn_dim, cfg.hidden_dim),
             w_down: WeightMatrix::from_f32(det(cfg.hidden_dim * cfg.ffn_dim, s + 1.2), cfg.hidden_dim, cfg.ffn_dim),
+            extras: Default::default(),
         });
     }
 

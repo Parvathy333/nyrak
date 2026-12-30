@@ -766,6 +766,250 @@ impl GgufFile {
         Q6KMatrix::from_blocks(rows, cols, blocks)
     }
 
+    /// Reads a 2D or 3D GGML tensor `[cols, rows, (experts)]` and returns `num_slices`
+    /// row-major slices of shape `[rows, cols]`, keeping `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K`
+    /// compressed in RAM.
+    pub fn read_tensor_quantized_slices(
+        &self,
+        name: &str,
+        num_slices: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Vec<crate::llama::WeightMatrix>> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_quantized_slices",
+                message: format!("tensor '{name}' not found"),
+            })?;
+        let expected_numel = num_slices
+            .checked_mul(rows)
+            .and_then(|v| v.checked_mul(cols))
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_quantized_slices",
+                message: format!("shape overflow for '{name}' [{num_slices}, {rows}, {cols}]"),
+            })?;
+        if info.numel()? != expected_numel {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GgufFile::read_tensor_quantized_slices",
+                expected: format!("{expected_numel} elements for '{name}' [{num_slices}, {rows}, {cols}]"),
+                got: format!("{} elements (dims {:?})", info.numel()?, info.dims),
+            });
+        }
+        let raw = self.tensor_bytes(name)?;
+        let slice_elems = rows.checked_mul(cols).ok_or_else(|| NyrakError::InvalidData {
+            context: "GgufFile::read_tensor_quantized_slices",
+            message: "slice element overflow".to_string(),
+        })?;
+        let mut out = Vec::with_capacity(num_slices);
+
+        match info.dtype {
+            GgmlType::Q8_0 if cols % Q8_0_BLOCK_SIZE == 0 => {
+                let bpr_slice = slice_elems / Q8_0_BLOCK_SIZE;
+                let slice_bytes = bpr_slice * 34;
+                for s in 0..num_slices {
+                    let chunk_slice = &raw[s * slice_bytes..(s + 1) * slice_bytes];
+                    let mut blocks = Vec::with_capacity(bpr_slice);
+                    for chunk in chunk_slice.chunks_exact(34) {
+                        let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                        let mut q = [0i8; Q8_0_BLOCK_SIZE];
+                        for (i, &b) in chunk[2..34].iter().enumerate() {
+                            q[i] = b as i8;
+                        }
+                        blocks.push(Q8_0Block { scale, q });
+                    }
+                    out.push(crate::llama::WeightMatrix::Q8_0(Q8_0Matrix::from_blocks(
+                        rows, cols, blocks,
+                    )?));
+                }
+            }
+            GgmlType::Q4_0 if cols % Q4_0_BLOCK_SIZE == 0 => {
+                let bpr_slice = slice_elems / Q4_0_BLOCK_SIZE;
+                let slice_bytes = bpr_slice * 18;
+                for s in 0..num_slices {
+                    let chunk_slice = &raw[s * slice_bytes..(s + 1) * slice_bytes];
+                    let mut blocks = Vec::with_capacity(bpr_slice);
+                    for chunk in chunk_slice.chunks_exact(18) {
+                        let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                        let mut qs = [0u8; Q4_0_BLOCK_SIZE / 2];
+                        qs.copy_from_slice(&chunk[2..18]);
+                        blocks.push(Q4_0Block { scale, qs });
+                    }
+                    out.push(crate::llama::WeightMatrix::Q4_0(Q4_0Matrix::from_blocks(
+                        rows, cols, blocks,
+                    )?));
+                }
+            }
+            GgmlType::Q4K if cols % 256 == 0 => {
+                let bpr_slice = slice_elems / 256;
+                let slice_bytes = bpr_slice * 144;
+                for s in 0..num_slices {
+                    let chunk_slice = &raw[s * slice_bytes..(s + 1) * slice_bytes];
+                    let mut blocks = Vec::with_capacity(bpr_slice);
+                    for chunk in chunk_slice.chunks_exact(144) {
+                        let d = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                        let dmin = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+                        let mut scales = [0u8; 12];
+                        scales.copy_from_slice(&chunk[4..16]);
+                        let mut qs = [0u8; 128];
+                        qs.copy_from_slice(&chunk[16..144]);
+                        blocks.push(Q4KBlock { d, dmin, scales, qs });
+                    }
+                    out.push(crate::llama::WeightMatrix::Q4K(Q4KMatrix::from_blocks(
+                        rows, cols, blocks,
+                    )?));
+                }
+            }
+            GgmlType::Q6K if cols % 256 == 0 => {
+                let bpr_slice = slice_elems / 256;
+                let slice_bytes = bpr_slice * 210;
+                for s in 0..num_slices {
+                    let chunk_slice = &raw[s * slice_bytes..(s + 1) * slice_bytes];
+                    let mut blocks = Vec::with_capacity(bpr_slice);
+                    for chunk in chunk_slice.chunks_exact(210) {
+                        let mut ql = [0u8; 128];
+                        ql.copy_from_slice(&chunk[0..128]);
+                        let mut qh = [0u8; 64];
+                        qh.copy_from_slice(&chunk[128..192]);
+                        let mut scales = [0i8; 16];
+                        for (i, &b) in chunk[192..208].iter().enumerate() {
+                            scales[i] = b as i8;
+                        }
+                        let d = f16_to_f32(u16::from_le_bytes([chunk[208], chunk[209]]));
+                        blocks.push(Q6KBlock { ql, qh, scales, d });
+                    }
+                    out.push(crate::llama::WeightMatrix::Q6K(Q6KMatrix::from_blocks(
+                        rows, cols, blocks,
+                    )?));
+                }
+            }
+            _ => {
+                let all = self.read_tensor_as_f32(name)?;
+                for s in 0..num_slices {
+                    let slice = all[s * slice_elems..(s + 1) * slice_elems].to_vec();
+                    out.push(crate::llama::WeightMatrix::from_f32(slice, rows, cols));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads a row-range `[row_start..row_start + num_rows]` from a 2D tensor, preserving
+    /// compact quantized storage when aligned cleanly.
+    pub fn read_tensor_row_slice(
+        &self,
+        name: &str,
+        total_rows: usize,
+        cols: usize,
+        row_start: usize,
+        num_rows: usize,
+    ) -> Result<crate::llama::WeightMatrix> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_row_slice",
+                message: format!("tensor '{name}' not found"),
+            })?;
+        let expected_numel = total_rows.checked_mul(cols).ok_or_else(|| NyrakError::InvalidData {
+            context: "GgufFile::read_tensor_row_slice",
+            message: format!("shape overflow for '{name}' [{total_rows}, {cols}]"),
+        })?;
+        if info.numel()? != expected_numel {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GgufFile::read_tensor_row_slice",
+                expected: format!("{expected_numel} elements for '{name}' [{total_rows}, {cols}]"),
+                got: format!("{} elements (dims {:?})", info.numel()?, info.dims),
+            });
+        }
+        if row_start.checked_add(num_rows).map(|e| e > total_rows).unwrap_or(true) {
+            return Err(NyrakError::OutOfBounds {
+                context: "GgufFile::read_tensor_row_slice",
+                index: row_start.saturating_add(num_rows),
+                len: total_rows,
+            });
+        }
+        let raw = self.tensor_bytes(name)?;
+        match info.dtype {
+            GgmlType::Q8_0 if cols % Q8_0_BLOCK_SIZE == 0 => {
+                let row_bytes = (cols / Q8_0_BLOCK_SIZE) * 34;
+                let sub = &raw[row_start * row_bytes..(row_start + num_rows) * row_bytes];
+                let mut blocks = Vec::with_capacity(sub.len() / 34);
+                for chunk in sub.chunks_exact(34) {
+                    let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    let mut q = [0i8; Q8_0_BLOCK_SIZE];
+                    for (i, &b) in chunk[2..34].iter().enumerate() {
+                        q[i] = b as i8;
+                    }
+                    blocks.push(Q8_0Block { scale, q });
+                }
+                Ok(crate::llama::WeightMatrix::Q8_0(Q8_0Matrix::from_blocks(
+                    num_rows, cols, blocks,
+                )?))
+            }
+            GgmlType::Q4_0 if cols % Q4_0_BLOCK_SIZE == 0 => {
+                let row_bytes = (cols / Q4_0_BLOCK_SIZE) * 18;
+                let sub = &raw[row_start * row_bytes..(row_start + num_rows) * row_bytes];
+                let mut blocks = Vec::with_capacity(sub.len() / 18);
+                for chunk in sub.chunks_exact(18) {
+                    let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    let mut qs = [0u8; Q4_0_BLOCK_SIZE / 2];
+                    qs.copy_from_slice(&chunk[2..18]);
+                    blocks.push(Q4_0Block { scale, qs });
+                }
+                Ok(crate::llama::WeightMatrix::Q4_0(Q4_0Matrix::from_blocks(
+                    num_rows, cols, blocks,
+                )?))
+            }
+            GgmlType::Q4K if cols % 256 == 0 => {
+                let row_bytes = (cols / 256) * 144;
+                let sub = &raw[row_start * row_bytes..(row_start + num_rows) * row_bytes];
+                let mut blocks = Vec::with_capacity(sub.len() / 144);
+                for chunk in sub.chunks_exact(144) {
+                    let d = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    let dmin = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+                    let mut scales = [0u8; 12];
+                    scales.copy_from_slice(&chunk[4..16]);
+                    let mut qs = [0u8; 128];
+                    qs.copy_from_slice(&chunk[16..144]);
+                    blocks.push(Q4KBlock { d, dmin, scales, qs });
+                }
+                Ok(crate::llama::WeightMatrix::Q4K(Q4KMatrix::from_blocks(
+                    num_rows, cols, blocks,
+                )?))
+            }
+            GgmlType::Q6K if cols % 256 == 0 => {
+                let row_bytes = (cols / 256) * 210;
+                let sub = &raw[row_start * row_bytes..(row_start + num_rows) * row_bytes];
+                let mut blocks = Vec::with_capacity(sub.len() / 210);
+                for chunk in sub.chunks_exact(210) {
+                    let mut ql = [0u8; 128];
+                    ql.copy_from_slice(&chunk[0..128]);
+                    let mut qh = [0u8; 64];
+                    qh.copy_from_slice(&chunk[128..192]);
+                    let mut scales = [0i8; 16];
+                    for (i, &b) in chunk[192..208].iter().enumerate() {
+                        scales[i] = b as i8;
+                    }
+                    let d = f16_to_f32(u16::from_le_bytes([chunk[208], chunk[209]]));
+                    blocks.push(Q6KBlock { ql, qh, scales, d });
+                }
+                Ok(crate::llama::WeightMatrix::Q6K(Q6KMatrix::from_blocks(
+                    num_rows, cols, blocks,
+                )?))
+            }
+            _ => {
+                let all = self.read_tensor_as_f32(name)?;
+                let start = row_start * cols;
+                let end = (row_start + num_rows) * cols;
+                Ok(crate::llama::WeightMatrix::from_f32(
+                    all[start..end].to_vec(),
+                    num_rows,
+                    cols,
+                ))
+            }
+        }
+    }
+
     /// Convenience helper for `general.architecture`.
     pub fn architecture(&self) -> Option<&str> {
         self.metadata.get("general.architecture")?.as_str()

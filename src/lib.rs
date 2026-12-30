@@ -2,6 +2,7 @@
 
 pub mod adapt;
 pub mod backend;
+pub mod deepseek;
 pub mod doctor;
 pub mod error;
 pub mod generate;
@@ -20,18 +21,25 @@ pub mod tokenizer;
 pub use adapt::{AdaptationPlan, HostProfile};
 
 pub use backend::{cpu::CpuBackend, pool::SpinPool, pool::ThreadPool, simd, Backend};
+pub use deepseek::{
+    DeepSeek2Dims, DeepSeek2LayerWeights, DeepSeek2Model, DeepSeek2Weights, DeepSeekFfn,
+    DeepSeekQueryProj,
+};
 pub use doctor::{FitVerdict, HostInfo, PreflightReport};
 pub use error::{NyrakError, Result};
 pub use generate::{generate_tokens, GenerationStats};
 pub use gguf::{GgmlType, GgufFile, GgufTensorInfo, GgufValue};
 pub use gpt::{GptLayerWeights, GptModel, GptWeights};
-pub use llama::{LlamaLayerWeights, LlamaModel, LlamaWeights, RopeMode, WeightMatrix};
+pub use llama::{
+    FfnActivation, LlamaLayerExtras, LlamaLayerWeights, LlamaModel, LlamaModelOptions,
+    LlamaWeights, MoeFfnWeights, MoeScoring, RopeMode, SharedExpertWeights, WeightMatrix,
+};
 pub use model::{Architecture, Model, ModelConfig};
 pub use quant::{
     Q4KBlock, Q4KMatrix, Q4_0Block, Q4_0Matrix, Q6KBlock, Q6KMatrix, Q8_0Block, Q8_0Matrix,
     Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE, QK_K,
 };
-pub use registry::{load_model_auto, LoadedModel};
+pub use registry::{is_supported_architecture, load_model_auto, LoadedModel, SUPPORTED_ARCHITECTURES};
 pub use sampler::{Sampler, SamplerConfig};
 pub use speculate::{generate_speculative, SpeculateStats};
 pub use tensor::{Tensor, TensorView, TensorViewMut};

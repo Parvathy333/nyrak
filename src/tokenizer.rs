@@ -319,7 +319,7 @@ impl Tokenizer {
 
         let use_gpt2 = match model_type {
             Some("gpt2") => true,
-            Some("llama") => false,
+            Some("llama") | Some("gemma") => false,
             _ => !has_scores && has_merges,
         };
 

@@ -49,6 +49,7 @@ fn make_tiny_llama(seed_offset: f32) -> LlamaModel<CpuBackend> {
             w_gate: WeightMatrix::from_f32(det(cfg.ffn_dim * cfg.hidden_dim, s + 0.4), cfg.ffn_dim, cfg.hidden_dim),
             w_up: WeightMatrix::from_f32(det(cfg.ffn_dim * cfg.hidden_dim, s + 0.5), cfg.ffn_dim, cfg.hidden_dim),
             w_down: WeightMatrix::from_f32(det(cfg.hidden_dim * cfg.ffn_dim, s + 0.6), cfg.hidden_dim, cfg.ffn_dim),
+            extras: Default::default(),
         });
     }
     let weights = LlamaWeights {

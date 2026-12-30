@@ -1,22 +1,60 @@
 use crate::backend::Backend;
+use crate::deepseek::DeepSeek2Model;
 use crate::error::{NyrakError, Result};
 use crate::gguf::GgufFile;
 use crate::gpt::GptModel;
 use crate::llama::{LlamaModel, RopeMode};
 use crate::model::{Model, ModelConfig};
 
+/// Canonical list of all GGUF `general.architecture` names supported by Nyrak.
+pub const SUPPORTED_ARCHITECTURES: &[&str] = &[
+    "llama",
+    "mistral",
+    "tinyllama",
+    "smollm",
+    "llama4",
+    "qwen2",
+    "qwen2.5",
+    "qwen3",
+    "gemma",
+    "gemma2",
+    "gemma3",
+    "phi3",
+    "phi4",
+    "mixtral",
+    "qwen2moe",
+    "qwen3moe",
+    "deepseek2",
+    "gpt2",
+    "gpt",
+];
+
+/// Returns `true` if `arch` (case-insensitive) is supported by `load_model_auto`.
+#[inline]
+pub fn is_supported_architecture(arch: &str) -> bool {
+    let lower = arch.to_ascii_lowercase();
+    SUPPORTED_ARCHITECTURES.iter().any(|&a| a == lower)
+}
+
 /// Dynamically dispatched model loaded from any supported GGUF architecture.
 pub enum LoadedModel<B: Backend> {
     Llama(LlamaModel<B>),
     Gpt(GptModel<B>),
+    DeepSeek2(DeepSeek2Model<B>),
 }
 
 impl<B: Backend> LoadedModel<B> {
     /// Returns the detected architecture label.
     pub fn arch_name(&self) -> &'static str {
         match self {
-            Self::Llama(_) => "llama-family",
+            Self::Llama(m) => match m.config().architecture {
+                crate::model::Architecture::Gemma => "gemma-family",
+                crate::model::Architecture::Phi => "phi-family",
+                crate::model::Architecture::Moe => "moe-family",
+                _ => "llama-family",
+            },
             Self::Gpt(_) => "gpt-family",
+            Self::DeepSeek2(_) => "deepseek2-mla",
         }
     }
 
@@ -25,13 +63,16 @@ impl<B: Backend> LoadedModel<B> {
         match self {
             Self::Llama(m) => m.weights_byte_size(),
             Self::Gpt(m) => m.weights_byte_size(),
+            Self::DeepSeek2(m) => m.weights_byte_size(),
         }
     }
 
-    /// Optionally overrides RoPE mode for Llama-family models.
+    /// Optionally overrides RoPE mode for rotary architectures.
     pub fn set_rope_mode(&mut self, mode: RopeMode) {
-        if let Self::Llama(m) = self {
-            m.set_rope_mode(mode);
+        match self {
+            Self::Llama(m) => m.set_rope_mode(mode),
+            Self::DeepSeek2(m) => m.set_rope_mode(mode),
+            Self::Gpt(_) => {}
         }
     }
 }
@@ -41,6 +82,7 @@ impl<B: Backend> Model for LoadedModel<B> {
         match self {
             Self::Llama(m) => m.config(),
             Self::Gpt(m) => m.config(),
+            Self::DeepSeek2(m) => m.config(),
         }
     }
 
@@ -48,6 +90,7 @@ impl<B: Backend> Model for LoadedModel<B> {
         match self {
             Self::Llama(m) => m.forward_token(token_id, pos, out_logits),
             Self::Gpt(m) => m.forward_token(token_id, pos, out_logits),
+            Self::DeepSeek2(m) => m.forward_token(token_id, pos, out_logits),
         }
     }
 
@@ -61,6 +104,9 @@ impl<B: Backend> Model for LoadedModel<B> {
         match self {
             Self::Llama(m) => m.forward_token_with_logits(token_id, pos, compute_logits, out_logits),
             Self::Gpt(m) => m.forward_token_with_logits(token_id, pos, compute_logits, out_logits),
+            Self::DeepSeek2(m) => {
+                m.forward_token_with_logits(token_id, pos, compute_logits, out_logits)
+            }
         }
     }
 
@@ -68,6 +114,7 @@ impl<B: Backend> Model for LoadedModel<B> {
         match self {
             Self::Llama(m) => m.reset(),
             Self::Gpt(m) => m.reset(),
+            Self::DeepSeek2(m) => m.reset(),
         }
     }
 }
@@ -86,14 +133,24 @@ pub fn load_model_auto<B: Backend>(
         })?
         .to_ascii_lowercase();
     match arch.as_str() {
-        "llama" | "mistral" | "tinyllama" | "smollm" | "qwen2" | "qwen3" => {
+        "llama" | "mistral" | "tinyllama" | "smollm" | "llama4" | "qwen2" | "qwen2.5"
+        | "qwen3" | "gemma" | "gemma2" | "gemma3" | "phi3" | "phi4" | "mixtral" | "qwen2moe"
+        | "qwen3moe" => {
             let mut model = LlamaModel::from_gguf_with_prefix(gguf, &arch, backend)?;
             let detected_rope = match arch.as_str() {
-                "qwen2" | "qwen3" | "smollm" => RopeMode::NeoX,
+                "qwen2" | "qwen2.5" | "qwen3" | "qwen2moe" | "qwen3moe" | "smollm" | "gemma"
+                | "gemma2" | "gemma3" | "phi3" | "phi4" => RopeMode::NeoX,
                 _ => RopeMode::Interleaved,
             };
             model.set_rope_mode(rope_override.unwrap_or(detected_rope));
             Ok(LoadedModel::Llama(model))
+        }
+        "deepseek2" => {
+            let mut model = DeepSeek2Model::from_gguf(gguf, backend)?;
+            if let Some(mode) = rope_override {
+                model.set_rope_mode(mode);
+            }
+            Ok(LoadedModel::DeepSeek2(model))
         }
         "gpt2" | "gpt" => Ok(LoadedModel::Gpt(GptModel::from_gguf(gguf, backend)?)),
         _ => Err(NyrakError::Unsupported(

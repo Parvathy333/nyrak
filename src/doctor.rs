@@ -70,10 +70,7 @@ impl PreflightReport {
             .architecture()
             .unwrap_or("unknown")
             .to_ascii_lowercase();
-        let arch_supported = matches!(
-            architecture.as_str(),
-            "llama" | "mistral" | "tinyllama" | "smollm" | "qwen2" | "qwen3" | "gpt2" | "gpt"
-        );
+        let arch_supported = crate::registry::is_supported_architecture(&architecture);
 
         // Track both on-disk tensor bytes and estimated in-RAM loaded bytes.
         let mut file_weight_bytes = 0u64;
@@ -141,14 +138,25 @@ impl PreflightReport {
         let heads = get_u("attention.head_count").unwrap_or(1).max(1);
         let kv_heads = get_u("attention.head_count_kv").unwrap_or(heads);
         let context_len = get_u("context_length").unwrap_or(0);
-        let head_dim = hidden / heads;
-        let kv_dim = kv_heads * head_dim;
+        let head_dim = get_u("attention.key_length").unwrap_or(hidden / heads);
+        let v_head_dim = get_u("attention.value_length").unwrap_or(head_dim);
 
-        // K + V caches in FP32 (4 bytes per element) across all layers.
-        let kv_cache_bytes = (layers as u64)
-            .saturating_mul(context_len as u64)
-            .saturating_mul(kv_dim as u64)
-            .saturating_mul(2 * 4);
+        // Accurate KV cache estimate: compact latent cache for DeepSeek2 MLA, else K+V FP32.
+        let kv_cache_bytes = if architecture == "deepseek2" {
+            let kv_rank = get_u("attention.kv_lora_rank").unwrap_or(0);
+            let rope_dim = get_u("rope.dimension_count").unwrap_or(0);
+            (layers as u64)
+                .saturating_mul(context_len as u64)
+                .saturating_mul((kv_rank + rope_dim) as u64)
+                .saturating_mul(4)
+        } else {
+            let k_dim = kv_heads.saturating_mul(head_dim);
+            let v_dim = kv_heads.saturating_mul(v_head_dim);
+            (layers as u64)
+                .saturating_mul(context_len as u64)
+                .saturating_mul(k_dim.saturating_add(v_dim) as u64)
+                .saturating_mul(4)
+        };
 
         let overhead_bytes = 64 * 1024 * 1024u64;
         let total_estimated_bytes = weight_bytes

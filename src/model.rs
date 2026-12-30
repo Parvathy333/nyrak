@@ -3,10 +3,18 @@ use crate::error::Result;
 /// Supported transformer architecture families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Architecture {
-    /// RMSNorm + RoPE + SwiGLU + optional GQA (Llama, Qwen, SmolLM, Mistral, etc.).
+    /// RMSNorm + RoPE + SwiGLU + optional GQA (Llama, Mistral, TinyLlama, SmolLM, Qwen2/3, etc.).
     Llama,
     /// LayerNorm + learned positional embeddings + GELU + standard MLP (GPT-style).
     Gpt,
+    /// Gemma / Gemma2 / Gemma3 (RMSNorm, GeGLU, embedding scaling, post-norms, softcap, SWA).
+    Gemma,
+    /// Phi-3 / Phi-4 (fused QKV/gate-up support, RMSNorm, SwiGLU, partial RoPE).
+    Phi,
+    /// Sparse Mixture-of-Experts decoder (Mixtral, Qwen2-MoE, Qwen3-MoE, Llama-4 text).
+    Moe,
+    /// DeepSeek-V2 / V3 / R1 (Multi-head Latent Attention + dense/MoE blocks).
+    DeepSeek2,
 }
 
 /// Core transformer dimensions shared across loaders and model implementations.
