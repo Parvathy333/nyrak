@@ -1,5 +1,6 @@
 //! Nyrak — modular, zero-dependency pure-Rust CPU inference framework for LLMs and SLMs.
 
+pub mod adapt;
 pub mod backend;
 pub mod doctor;
 pub mod error;
@@ -11,9 +12,12 @@ pub mod model;
 pub mod quant;
 pub mod registry;
 pub mod sampler;
+pub mod server;
 pub mod speculate;
 pub mod tensor;
 pub mod tokenizer;
+
+pub use adapt::{AdaptationPlan, HostProfile};
 
 pub use backend::{cpu::CpuBackend, pool::SpinPool, pool::ThreadPool, simd, Backend};
 pub use doctor::{FitVerdict, HostInfo, PreflightReport};

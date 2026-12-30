@@ -19,6 +19,7 @@ fn print_usage() {
          \tnyrak run <model.gguf> -p \"prompt\" [options]   Run streaming CPU inference\n\
          \tnyrak speculate <draft> <target> -p \"prompt\"   Exact greedy speculative decoding\n\
          \tnyrak chat <model.gguf> [options]              Interactive prompt loop (loads once)\n\
+         \tnyrak ui [--port 8787] [--models ./models]    Launch local offline Nyrak Studio web UI\n\
          \tnyrak autotune                                 Find optimal thread count for this CPU\n\
          \tnyrak bench                                    Run local CPU micro-benchmarks\n\
          \tnyrak help                                     Show this message\n\
@@ -711,6 +712,43 @@ fn run_bench() {
     bench_shape(32000, 2048, 3, mt);
 }
 
+fn run_ui(args: &[String]) {
+    let mut port = 8787u16;
+    let mut models_dir = std::path::PathBuf::from("models");
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --port");
+                    std::process::exit(1);
+                });
+                port = v.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --port: {v}");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--models" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --models");
+                    std::process::exit(1);
+                });
+                models_dir = std::path::PathBuf::from(v);
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option: {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Err(err) = nyrak::server::serve_studio(port, models_dir) {
+        eprintln!("failed to start Nyrak Studio: {err}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -725,6 +763,7 @@ fn main() {
         },
         Some("doctor") => run_doctor(&args[2..]),
         Some("autotune") => run_autotune(),
+        Some("ui") | Some("serve") => run_ui(&args[2..]),
         Some("run") => run_generate(&args[2..]),
         Some("speculate") => run_speculate(&args[2..]),
         Some("chat") => run_chat(&args[2..]),

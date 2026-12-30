@@ -10,8 +10,8 @@
 <p align="center">
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-550.5%20KiB-38bdf8" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-31%20passed-22c55e" />
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-802.0%20KiB-38bdf8" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-36%20passed-22c55e" />
   <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA%20int8-a855f7" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-64748b" />
 </p>
@@ -97,6 +97,9 @@ cargo build --release --offline
 
 ### CLI Commands
 ```powershell
+# Launch the offline Nyrak Studio Web UI (loopback-only at http://127.0.0.1:8787/)
+.\target\release\nyrak.exe ui --port 8787 --models .\models
+
 # Runtime capabilities & host hardware snapshot
 .\target\release\nyrak.exe info
 
