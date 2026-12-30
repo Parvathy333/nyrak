@@ -285,3 +285,57 @@ fn registry_rejects_missing_architecture_metadata() {
     let gguf = GgufFile::from_bytes(buf).unwrap();
     assert!(nyrak::load_model_auto(&gguf, CpuBackend::single_threaded(), None).is_err());
 }
+
+#[test]
+fn llama_tokenizer_uses_sentencepiece_even_when_merges_present() {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes()); // version
+    buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+    buf.extend_from_slice(&4u64.to_le_bytes()); // kv_count
+
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    // 1. tokenizer.ggml.model = "llama"
+    push_str(&mut buf, "tokenizer.ggml.model");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "llama");
+
+    // 2. tokenizer.ggml.tokens = ["<0x0A>", "\u{2581}hello", "\u{2581}world"]
+    let tokens = ["<0x0A>", "\u{2581}hello", "\u{2581}world"];
+    push_str(&mut buf, "tokenizer.ggml.tokens");
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+    for t in tokens {
+        push_str(&mut buf, t);
+    }
+
+    // 3. tokenizer.ggml.scores
+    push_str(&mut buf, "tokenizer.ggml.scores");
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&6u32.to_le_bytes());
+    buf.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+    for s in [0.0f32, 1.0, 1.0] {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+
+    // 4. tokenizer.ggml.merges (present on some SentencePiece GGUFs like TinyLlama)
+    push_str(&mut buf, "tokenizer.ggml.merges");
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    push_str(&mut buf, "a b");
+
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+
+    let gguf = GgufFile::from_bytes(buf).expect("valid gguf");
+    let tok = Tokenizer::from_gguf(&gguf).expect("tokenizer loaded");
+    assert_eq!(tok.profile(), nyrak::TokenizerProfile::SentencePiece);
+    assert_eq!(tok.decode_token(0), "\n");
+    assert_eq!(tok.decode(&[1, 2]), " hello world");
+}

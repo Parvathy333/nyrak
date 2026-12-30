@@ -313,10 +313,17 @@ impl Tokenizer {
         let model_type = gguf
             .metadata
             .get("tokenizer.ggml.model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("llama");
+            .and_then(|v| v.as_str());
+        let has_scores = gguf.metadata.contains_key("tokenizer.ggml.scores");
+        let has_merges = gguf.metadata.contains_key("tokenizer.ggml.merges");
 
-        if model_type == "gpt2" || gguf.metadata.contains_key("tokenizer.ggml.merges") {
+        let use_gpt2 = match model_type {
+            Some("gpt2") => true,
+            Some("llama") => false,
+            _ => !has_scores && has_merges,
+        };
+
+        if use_gpt2 {
             let merges_list = match gguf.metadata.get("tokenizer.ggml.merges") {
                 Some(GgufValue::Array(items)) => {
                     let mut out = Vec::with_capacity(items.len());

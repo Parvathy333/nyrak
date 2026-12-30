@@ -11,7 +11,7 @@
   <a href="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/Parvathy333/nyrak/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Parvathy333/nyrak?color=c9623b" /></a>
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-36%20passed-22c55e" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-37%20passed-22c55e" />
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-38bdf8" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
@@ -225,7 +225,7 @@ src/
 ├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI entry point
-tests/                        # 36 unit & integration tests across 8 test files
+tests/                        # 37 unit & integration tests across 8 test files
 CONTRIBUTING.md               # Contribution guidelines
 SECURITY.md                   # Local trust boundary & security reporting
 LICENSE                       # MIT License
@@ -249,5 +249,5 @@ LICENSE                       # MIT License
 - Released under the [MIT License](LICENSE).
 
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>36/36 tests passing</strong> · Windows · Linux · macOS
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>37/37 tests passing</strong> · Windows · Linux · macOS
 </p>
