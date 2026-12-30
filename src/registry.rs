@@ -51,6 +51,19 @@ impl<B: Backend> Model for LoadedModel<B> {
         }
     }
 
+    fn forward_token_with_logits(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Llama(m) => m.forward_token_with_logits(token_id, pos, compute_logits, out_logits),
+            Self::Gpt(m) => m.forward_token_with_logits(token_id, pos, compute_logits, out_logits),
+        }
+    }
+
     fn reset(&mut self) {
         match self {
             Self::Llama(m) => m.reset(),
@@ -65,7 +78,13 @@ pub fn load_model_auto<B: Backend>(
     backend: B,
     rope_override: Option<RopeMode>,
 ) -> Result<LoadedModel<B>> {
-    let arch = gguf.architecture().unwrap_or("llama").to_ascii_lowercase();
+    let arch = gguf
+        .architecture()
+        .ok_or_else(|| NyrakError::InvalidData {
+            context: "load_model_auto",
+            message: "missing required 'general.architecture' metadata in GGUF".to_string(),
+        })?
+        .to_ascii_lowercase();
     match arch.as_str() {
         "llama" | "mistral" | "tinyllama" | "smollm" | "qwen2" | "qwen3" => {
             let mut model = LlamaModel::from_gguf_with_prefix(gguf, &arch, backend)?;

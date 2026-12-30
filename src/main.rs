@@ -19,6 +19,7 @@ fn print_usage() {
          \tnyrak run <model.gguf> -p \"prompt\" [options]   Run streaming CPU inference\n\
          \tnyrak speculate <draft> <target> -p \"prompt\"   Exact greedy speculative decoding\n\
          \tnyrak chat <model.gguf> [options]              Interactive prompt loop (loads once)\n\
+         \tnyrak ui [--port 8787] [--models ./models]    Launch local offline Nyrak Studio web UI\n\
          \tnyrak autotune                                 Find optimal thread count for this CPU\n\
          \tnyrak bench                                    Run local CPU micro-benchmarks\n\
          \tnyrak help                                     Show this message\n\
@@ -30,6 +31,7 @@ fn print_usage() {
          \t--top-k <K>            Top-k cutoff (default: 40)\n\
          \t--top-p <P>            Nucleus sampling cutoff (default: 0.9)\n\
          \t--seed <U64>           RNG seed (default: 42)\n\
+         \t--threads <N>          Worker thread count (default: 1)\n\
          \t--rope <mode>          interleaved | neox (auto-detected if omitted)\n\
          \t--json                 Emit structured JSON output (doctor / run)",
         env!("CARGO_PKG_VERSION")
@@ -50,11 +52,11 @@ fn run_info() {
             avail as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     }
-    println!("Quantization:       Direct Q8_0/Q4_0 (AVX2+FMA) + F16/Q5_0/Q5_1/Q4_K/Q6_K GGUF import");
-    println!("Formats:            GGUF v2/v3 parser (auto-detects architecture & RoPE)");
-    println!("Tokenizer:          Score-based BPE (GGUF metadata)");
+    println!("Quantization:       Direct Q8_0/Q4_0/Q4_K/Q6_K (integer AVX2 maddubs) + F16/Q5_0/Q5_1 import");
+    println!("Formats:            GGUF v2/v3 parser (header-only doctor · auto-detect arch & RoPE)");
+    println!("Tokenizer:          SentencePiece + GPT-2 ByteLevel BPE (GGUF metadata)");
     println!("Architectures:      Llama-family & GPT-family (auto-dispatched via registry)");
-    println!("Differentiators:    AVX2+FMA SIMD · speculative decoding · doctor preflight · autotune · --json");
+    println!("Differentiators:    int8 AVX2+FMA · lock-free SpinPool · direct K-quants · speculative · doctor · --json");
 }
 
 fn run_doctor(args: &[String]) {
@@ -63,8 +65,8 @@ fn run_doctor(args: &[String]) {
         std::process::exit(1);
     };
     let as_json = args.iter().any(|a| a == "--json");
-    let gguf = GgufFile::load(path).unwrap_or_else(|err| {
-        eprintln!("failed to load GGUF '{path}': {err}");
+    let gguf = GgufFile::load_header(path).unwrap_or_else(|err| {
+        eprintln!("failed to load GGUF header '{path}': {err}");
         std::process::exit(1);
     });
     let host = HostInfo::detect();
@@ -84,7 +86,8 @@ fn run_doctor(args: &[String]) {
     );
     println!("  Tensors:          {}", report.tensor_count);
     println!("  Context length:   {}", report.context_len);
-    println!("  Weight memory:    {:.2} MiB", mib(report.weight_bytes));
+    println!("  File weights:     {:.2} MiB", mib(report.file_weight_bytes));
+    println!("  Loaded weights:   {:.2} MiB", mib(report.weight_bytes));
     println!("  KV cache est.:    {:.2} MiB (FP32 full context)", mib(report.kv_cache_bytes));
     println!("  Runtime margin:   {:.2} MiB", mib(report.overhead_bytes));
     println!("  Total est. RAM:   {:.2} MiB", mib(report.total_estimated_bytes));
@@ -151,7 +154,7 @@ fn run_autotune() {
 }
 
 fn run_inspect(path: &str) {
-    match GgufFile::load(path) {
+    match GgufFile::load_header(path) {
         Ok(file) => {
             println!("File:         {path}");
             println!("GGUF version: {}", file.version);
@@ -179,6 +182,7 @@ struct RunArgs {
     max_tokens: usize,
     sampler_cfg: SamplerConfig,
     rope_mode: Option<RopeMode>,
+    threads: usize,
     as_json: bool,
 }
 
@@ -192,6 +196,7 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
     let mut max_tokens = 64usize;
     let mut sampler_cfg = SamplerConfig::default();
     let mut rope_mode = None;
+    let mut threads = 1usize;
     let mut as_json = false;
 
     let mut i = 1usize;
@@ -282,6 +287,18 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
                     std::process::exit(1);
                 }
             }
+            "--threads" => {
+                if let Some(v) = args.get(i + 1) {
+                    threads = v.parse::<usize>().unwrap_or_else(|_| {
+                        eprintln!("invalid --threads: {v}");
+                        std::process::exit(1);
+                    }).max(1);
+                    i += 2;
+                } else {
+                    eprintln!("missing value for --threads");
+                    std::process::exit(1);
+                }
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -304,6 +321,7 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
         max_tokens,
         sampler_cfg,
         rope_mode,
+        threads,
         as_json,
     }
 }
@@ -317,7 +335,7 @@ fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokeniz
         eprintln!("failed to load tokenizer: {err}");
         std::process::exit(1);
     });
-    let model = load_model_auto(&gguf, CpuBackend::single_threaded(), opts.rope_mode)
+    let model = load_model_auto(&gguf, CpuBackend::new(opts.threads), opts.rope_mode)
         .unwrap_or_else(|err| {
             eprintln!("failed to load model: {err}");
             std::process::exit(1);
@@ -327,7 +345,7 @@ fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokeniz
 
 fn run_speculate(args: &[String]) {
     if args.len() < 2 {
-        eprintln!("usage: nyrak speculate <draft.gguf> <target.gguf> -p \"prompt\" [-n 64] [--gamma 4] [--json]");
+        eprintln!("usage: nyrak speculate <draft.gguf> <target.gguf> -p \"prompt\" [-n 64] [--gamma 4] [--threads N] [--json]");
         std::process::exit(1);
     }
     let draft_path = &args[0];
@@ -335,6 +353,7 @@ fn run_speculate(args: &[String]) {
     let mut prompt = String::new();
     let mut max_tokens = 64usize;
     let mut gamma = 4usize;
+    let mut threads = 1usize;
     let mut as_json = false;
 
     let mut i = 2usize;
@@ -352,7 +371,10 @@ fn run_speculate(args: &[String]) {
                     eprintln!("missing value for {}", args[i]);
                     std::process::exit(1);
                 });
-                max_tokens = v.parse().unwrap_or(64);
+                max_tokens = v.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --max-tokens: {v}");
+                    std::process::exit(1);
+                });
                 i += 2;
             }
             "--gamma" => {
@@ -360,7 +382,21 @@ fn run_speculate(args: &[String]) {
                     eprintln!("missing value for --gamma");
                     std::process::exit(1);
                 });
-                gamma = v.parse().unwrap_or(4);
+                gamma = v.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --gamma: {v}");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--threads" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --threads");
+                    std::process::exit(1);
+                });
+                threads = v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("invalid --threads: {v}");
+                    std::process::exit(1);
+                }).max(1);
                 i += 2;
             }
             "--json" => {
@@ -390,12 +426,12 @@ fn run_speculate(args: &[String]) {
         eprintln!("failed to load target tokenizer: {e}");
         std::process::exit(1);
     });
-    let mut draft = load_model_auto(&draft_gguf, CpuBackend::single_threaded(), None)
+    let mut draft = load_model_auto(&draft_gguf, CpuBackend::new(threads), None)
         .unwrap_or_else(|e| {
             eprintln!("failed to load draft model: {e}");
             std::process::exit(1);
         });
-    let mut target = load_model_auto(&target_gguf, CpuBackend::single_threaded(), None)
+    let mut target = load_model_auto(&target_gguf, CpuBackend::new(threads), None)
         .unwrap_or_else(|e| {
             eprintln!("failed to load target model: {e}");
             std::process::exit(1);
@@ -577,93 +613,140 @@ fn run_chat(args: &[String]) {
     }
 }
 
-fn run_bench() {
-    let rows = 1024usize;
-    let cols = 1024usize;
-    let iters = 40usize;
-
+fn bench_shape(rows: usize, cols: usize, iters: usize, threads: usize) {
     let mut w = Vec::with_capacity(rows * cols);
     for i in 0..(rows * cols) {
         let v = ((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) as f32;
         w.push((v / 32768.0) - 1.0);
     }
-    let mut x = Vec::with_capacity(cols);
-    for i in 0..cols {
-        x.push(((i as f32) * 0.013).sin());
-    }
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).sin()).collect();
     let mut y = vec![0.0f32; rows];
 
     let cpu_1t = CpuBackend::single_threaded();
-    let cpu_mt = CpuBackend::auto();
+    let cpu_mt = CpuBackend::new(threads);
     let w_q8 = Q8_0Matrix::from_f32(&w, rows, cols).expect("valid Q8_0 dimensions");
     let w_q4 = Q4_0Matrix::from_f32(&w, rows, cols).expect("valid Q4_0 dimensions");
 
+    // Warm up
     cpu_1t.matvec(&w, rows, cols, &x, &mut y).unwrap();
-    cpu_mt.matvec(&w, rows, cols, &x, &mut y).unwrap();
     cpu_1t.matvec_q8_0(&w_q8, &x, &mut y).unwrap();
     cpu_1t.matvec_q4_0(&w_q4, &x, &mut y).unwrap();
+    if threads > 1 {
+        cpu_mt.matvec_q8_0(&w_q8, &x, &mut y).unwrap();
+        cpu_mt.matvec_q4_0(&w_q4, &x, &mut y).unwrap();
+    }
 
-    let flops_per_iter = 2.0 * (rows as f64) * (cols as f64);
+    let flops = 2.0 * (rows as f64) * (cols as f64) * (iters as f64);
+    let fp32_mb = (w.len() * std::mem::size_of::<f32>()) as f64 / (1024.0 * 1024.0);
+    let q8_mb = w_q8.byte_size() as f64 / (1024.0 * 1024.0);
+    let q4_mb = w_q4.byte_size() as f64 / (1024.0 * 1024.0);
 
     let t0 = Instant::now();
     for _ in 0..iters {
         cpu_1t.matvec(&w, rows, cols, &x, &mut y).unwrap();
     }
-    let dt_1t = t0.elapsed().as_secs_f64();
-    let gflops_1t = (flops_per_iter * iters as f64) / dt_1t / 1e9;
+    let dt_fp32_1t = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
     for _ in 0..iters {
-        cpu_mt.matvec(&w, rows, cols, &x, &mut y).unwrap();
+        cpu_1t.matvec_q8_0(&w_q8, &x, &mut y).unwrap();
     }
-    let dt_mt = t1.elapsed().as_secs_f64();
-    let gflops_mt = (flops_per_iter * iters as f64) / dt_mt / 1e9;
+    let dt_q8_1t = t1.elapsed().as_secs_f64();
 
     let t2 = Instant::now();
     for _ in 0..iters {
-        cpu_1t.matvec_q8_0(&w_q8, &x, &mut y).unwrap();
-    }
-    let dt_q8 = t2.elapsed().as_secs_f64();
-    let gflops_q8 = (flops_per_iter * iters as f64) / dt_q8 / 1e9;
-
-    let t3 = Instant::now();
-    for _ in 0..iters {
         cpu_1t.matvec_q4_0(&w_q4, &x, &mut y).unwrap();
     }
-    let dt_q4 = t3.elapsed().as_secs_f64();
-    let gflops_q4 = (flops_per_iter * iters as f64) / dt_q4 / 1e9;
+    let dt_q4_1t = t2.elapsed().as_secs_f64();
 
-    let fp32_mb = (w.len() * std::mem::size_of::<f32>()) as f64 / (1024.0 * 1024.0);
-    let q8_mb = w_q8.byte_size() as f64 / (1024.0 * 1024.0);
-    let q4_mb = w_q4.byte_size() as f64 / (1024.0 * 1024.0);
+    println!("\nShape {rows}x{cols} ({iters} iters) — FP32 {fp32_mb:.2} MiB | Q8_0 {q8_mb:.2} MiB | Q4_0 {q4_mb:.2} MiB");
+    println!(
+        "  FP32 (1T):  {:7.3} ms/iter | {:6.2} GFLOP/s",
+        dt_fp32_1t * 1000.0 / iters as f64,
+        flops / dt_fp32_1t / 1e9
+    );
+    println!(
+        "  Q8_0 (1T):  {:7.3} ms/iter | {:6.2} GFLOP/s",
+        dt_q8_1t * 1000.0 / iters as f64,
+        flops / dt_q8_1t / 1e9
+    );
+    println!(
+        "  Q4_0 (1T):  {:7.3} ms/iter | {:6.2} GFLOP/s",
+        dt_q4_1t * 1000.0 / iters as f64,
+        flops / dt_q4_1t / 1e9
+    );
 
-    println!("Nyrak CPU matvec micro-benchmark ({rows}x{cols}, {iters} iters)");
-    println!("  Weight size FP32:      {fp32_mb:.2} MiB");
-    println!(
-        "  Weight size Q8_0:      {q8_mb:.2} MiB ({:.2}x smaller)",
-        fp32_mb / q8_mb
-    );
-    println!(
-        "  Weight size Q4_0:      {q4_mb:.2} MiB ({:.2}x smaller)",
-        fp32_mb / q4_mb
-    );
-    println!(
-        "  FP32 (1 thread):       {:.3} ms/iter  |  {gflops_1t:.2} GFLOP/s",
-        dt_1t * 1000.0 / iters as f64
-    );
-    println!(
-        "  FP32 ({} threads):      {:.3} ms/iter  |  {gflops_mt:.2} GFLOP/s",
-        cpu_mt.num_threads(),
-        dt_mt * 1000.0 / iters as f64
-    );
-    println!(
-        "  Q8_0 (1 thread):       {:.3} ms/iter  |  {gflops_q8:.2} GFLOP/s",
-        dt_q8 * 1000.0 / iters as f64
-    );
-    println!(
-        "  Q4_0 (1 thread):       {:.3} ms/iter  |  {gflops_q4:.2} GFLOP/s",
-        dt_q4 * 1000.0 / iters as f64
-    );
+    if threads > 1 {
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            cpu_mt.matvec_q8_0(&w_q8, &x, &mut y).unwrap();
+        }
+        let dt_q8_mt = t3.elapsed().as_secs_f64();
+
+        let t4 = Instant::now();
+        for _ in 0..iters {
+            cpu_mt.matvec_q4_0(&w_q4, &x, &mut y).unwrap();
+        }
+        let dt_q4_mt = t4.elapsed().as_secs_f64();
+
+        println!(
+            "  Q8_0 ({threads}T):  {:7.3} ms/iter | {:6.2} GFLOP/s",
+            dt_q8_mt * 1000.0 / iters as f64,
+            flops / dt_q8_mt / 1e9
+        );
+        println!(
+            "  Q4_0 ({threads}T):  {:7.3} ms/iter | {:6.2} GFLOP/s",
+            dt_q4_mt * 1000.0 / iters as f64,
+            flops / dt_q4_mt / 1e9
+        );
+    }
+}
+
+fn run_bench() {
+    let host = HostInfo::detect();
+    let mt = host.logical_threads.min(4).max(1);
+    println!("Nyrak CPU matvec benchmark — kernel: {}", CpuBackend::single_threaded().name());
+    bench_shape(1024, 1024, 40, mt);
+    bench_shape(4096, 4096, 10, mt);
+    // TinyLlama LM-head shape ([vocab=32000, hidden=2048])
+    bench_shape(32000, 2048, 3, mt);
+}
+
+fn run_ui(args: &[String]) {
+    let mut port = 8787u16;
+    let mut models_dir = std::path::PathBuf::from("models");
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --port");
+                    std::process::exit(1);
+                });
+                port = v.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --port: {v}");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--models" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --models");
+                    std::process::exit(1);
+                });
+                models_dir = std::path::PathBuf::from(v);
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option: {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Err(err) = nyrak::server::serve_studio(port, models_dir) {
+        eprintln!("failed to start Nyrak Studio: {err}");
+        std::process::exit(1);
+    }
 }
 
 fn main() {
@@ -680,6 +763,7 @@ fn main() {
         },
         Some("doctor") => run_doctor(&args[2..]),
         Some("autotune") => run_autotune(),
+        Some("ui") | Some("serve") => run_ui(&args[2..]),
         Some("run") => run_generate(&args[2..]),
         Some("speculate") => run_speculate(&args[2..]),
         Some("chat") => run_chat(&args[2..]),

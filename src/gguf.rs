@@ -1,5 +1,8 @@
 use crate::error::{NyrakError, Result};
-use crate::quant::{Q4_0Block, Q4_0Matrix, Q8_0Block, Q8_0Matrix, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE};
+use crate::quant::{
+    Q4KBlock, Q4KMatrix, Q4_0Block, Q4_0Matrix, Q6KBlock, Q6KMatrix, Q8_0Block, Q8_0Matrix,
+    Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE,
+};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -202,6 +205,102 @@ impl GgufFile {
         Self::from_bytes(bytes)
     }
 
+    /// Reads ONLY the GGUF header, metadata, and tensor table without loading tensor payloads.
+    ///
+    /// Streams directly from disk via `BufReader` so even models with >16 MiB tokenizer headers
+    /// work cleanly without loading multi-GB tensor payloads into RAM.
+    pub fn load_header<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let file = File::open(path)?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic)?;
+        if magic != GGUF_MAGIC {
+            return Err(NyrakError::InvalidData {
+                context: "GgufFile::load_header",
+                message: format!("invalid magic bytes: {magic:?}"),
+            });
+        }
+        let version = stream_read_u32(&mut reader)?;
+        if version != 2 && version != 3 {
+            return Err(NyrakError::Unsupported(
+                "only GGUF format versions 2 and 3 are supported",
+            ));
+        }
+        let tensor_count = usize::try_from(stream_read_u64(&mut reader)?).map_err(|_| {
+            NyrakError::InvalidData {
+                context: "GgufFile::load_header",
+                message: "tensor_count exceeds usize".to_string(),
+            }
+        })?;
+        let kv_count = usize::try_from(stream_read_u64(&mut reader)?).map_err(|_| {
+            NyrakError::InvalidData {
+                context: "GgufFile::load_header",
+                message: "kv_count exceeds usize".to_string(),
+            }
+        })?;
+        if tensor_count > 1_000_000 || kv_count > 1_000_000 {
+            return Err(NyrakError::InvalidData {
+                context: "GgufFile::load_header",
+                message: "header entry count exceeds safety limit".to_string(),
+            });
+        }
+
+        let mut metadata = HashMap::with_capacity(kv_count.min(4096));
+        for _ in 0..kv_count {
+            let key = stream_read_string(&mut reader)?;
+            let val_type = stream_read_u32(&mut reader)?;
+            let val = stream_read_value(&mut reader, val_type)?;
+            metadata.insert(key, val);
+        }
+
+        let mut tensors = Vec::with_capacity(tensor_count.min(4096));
+        for _ in 0..tensor_count {
+            let name = stream_read_string(&mut reader)?;
+            let n_dims = usize::try_from(stream_read_u32(&mut reader)?).map_err(|_| {
+                NyrakError::InvalidData {
+                    context: "GgufFile::load_header",
+                    message: "n_dims exceeds usize".to_string(),
+                }
+            })?;
+            if n_dims > 16 {
+                return Err(NyrakError::InvalidData {
+                    context: "GgufFile::load_header",
+                    message: format!("tensor '{name}' n_dims ({n_dims}) exceeds safety limit"),
+                });
+            }
+            let mut dims = Vec::with_capacity(n_dims);
+            for _ in 0..n_dims {
+                dims.push(stream_read_u64(&mut reader)?);
+            }
+            let dtype = GgmlType::from_u32(stream_read_u32(&mut reader)?);
+            let offset = stream_read_u64(&mut reader)?;
+            tensors.push(GgufTensorInfo {
+                name,
+                dims,
+                dtype,
+                offset,
+            });
+        }
+
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .filter(|&a| a > 0 && a.is_power_of_two())
+            .unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+        let pos = std::io::Seek::stream_position(&mut reader)? as usize;
+        let data_offset = align_up(pos, alignment)?;
+
+        Ok(Self {
+            version,
+            alignment,
+            metadata,
+            tensors,
+            data_offset,
+            bytes: Vec::new(),
+        })
+    }
+
     /// Parses a GGUF v2/v3 payload from an in-memory byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let mut cur = Cursor::new(&bytes);
@@ -313,6 +412,13 @@ impl GgufFile {
 
     /// Returns the raw byte slice for a tensor (when its block layout is known).
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        if self.bytes.is_empty() {
+            return Err(NyrakError::InvalidData {
+                context: "GgufFile::tensor_bytes",
+                message: "GGUF was loaded with header-only mode (no tensor payload in memory)"
+                    .to_string(),
+            });
+        }
         let info = self
             .tensor_info(name)
             .ok_or_else(|| NyrakError::InvalidData {
@@ -322,8 +428,33 @@ impl GgufFile {
         let size = info.byte_size()?.ok_or(NyrakError::Unsupported(
             "tensor byte size is unknown for this GGML type",
         ))?;
-        let start = self.data_offset + info.offset as usize;
-        Ok(&self.bytes[start..start + size])
+        let rel = usize::try_from(info.offset).map_err(|_| NyrakError::InvalidData {
+            context: "GgufFile::tensor_bytes",
+            message: format!("tensor '{name}' offset exceeds usize"),
+        })?;
+        let start = self
+            .data_offset
+            .checked_add(rel)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::tensor_bytes",
+                message: format!("tensor '{name}' start offset overflow"),
+            })?;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::tensor_bytes",
+                message: format!("tensor '{name}' end offset overflow"),
+            })?;
+        if end > self.bytes.len() {
+            return Err(NyrakError::InvalidData {
+                context: "GgufFile::tensor_bytes",
+                message: format!(
+                    "tensor '{name}' range [{start}..{end}] exceeds loaded bytes ({})",
+                    self.bytes.len()
+                ),
+            });
+        }
+        Ok(&self.bytes[start..end])
     }
 
     /// Reads an `F32` tensor into an owned `Vec<f32>`.
@@ -564,6 +695,77 @@ impl GgufFile {
         Q4_0Matrix::from_blocks(rows, cols, blocks)
     }
 
+    /// Reads a 2D GGML `Q4_K` tensor directly into compact `Q4KMatrix` super-blocks (zero FP32 expansion).
+    pub fn read_tensor_q4_k_matrix(&self, name: &str) -> Result<Q4KMatrix> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_q4_k_matrix",
+                message: format!("tensor '{name}' not found"),
+            })?;
+        if info.dtype != GgmlType::Q4K {
+            return Err(NyrakError::Unsupported("tensor is not Q4_K"));
+        }
+        if info.dims.len() != 2 {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GgufFile::read_tensor_q4_k_matrix",
+                expected: "2D tensor [cols, rows]".to_string(),
+                got: format!("dims {:?}", info.dims),
+            });
+        }
+        let cols = info.dims[0] as usize;
+        let rows = info.dims[1] as usize;
+        let raw = self.tensor_bytes(name)?;
+        let mut blocks = Vec::with_capacity(raw.len() / 144);
+        for chunk in raw.chunks_exact(144) {
+            let d = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+            let mut scales = [0u8; 12];
+            scales.copy_from_slice(&chunk[4..16]);
+            let mut qs = [0u8; 128];
+            qs.copy_from_slice(&chunk[16..144]);
+            blocks.push(Q4KBlock { d, dmin, scales, qs });
+        }
+        Q4KMatrix::from_blocks(rows, cols, blocks)
+    }
+
+    /// Reads a 2D GGML `Q6_K` tensor directly into compact `Q6KMatrix` super-blocks (zero FP32 expansion).
+    pub fn read_tensor_q6_k_matrix(&self, name: &str) -> Result<Q6KMatrix> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_q6_k_matrix",
+                message: format!("tensor '{name}' not found"),
+            })?;
+        if info.dtype != GgmlType::Q6K {
+            return Err(NyrakError::Unsupported("tensor is not Q6_K"));
+        }
+        if info.dims.len() != 2 {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GgufFile::read_tensor_q6_k_matrix",
+                expected: "2D tensor [cols, rows]".to_string(),
+                got: format!("dims {:?}", info.dims),
+            });
+        }
+        let cols = info.dims[0] as usize;
+        let rows = info.dims[1] as usize;
+        let raw = self.tensor_bytes(name)?;
+        let mut blocks = Vec::with_capacity(raw.len() / 210);
+        for chunk in raw.chunks_exact(210) {
+            let mut ql = [0u8; 128];
+            ql.copy_from_slice(&chunk[0..128]);
+            let mut qh = [0u8; 64];
+            qh.copy_from_slice(&chunk[128..192]);
+            let mut scales = [0i8; 16];
+            for (i, &b) in chunk[192..208].iter().enumerate() {
+                scales[i] = b as i8;
+            }
+            let d = f16_to_f32(u16::from_le_bytes([chunk[208], chunk[209]]));
+            blocks.push(Q6KBlock { ql, qh, scales, d });
+        }
+        Q6KMatrix::from_blocks(rows, cols, blocks)
+    }
+
     /// Convenience helper for `general.architecture`.
     pub fn architecture(&self) -> Option<&str> {
         self.metadata.get("general.architecture")?.as_str()
@@ -696,7 +898,7 @@ fn read_value(cur: &mut Cursor<'_>, type_id: u32) -> Result<GgufValue> {
                 context: "gguf::read_value",
                 message: "array length exceeds usize".to_string(),
             })?;
-            let mut items = Vec::with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(cur.bytes.len().saturating_sub(cur.pos)));
             for _ in 0..len {
                 items.push(read_value(cur, elem_type)?);
             }
@@ -707,6 +909,88 @@ fn read_value(cur: &mut Cursor<'_>, type_id: u32) -> Result<GgufValue> {
         12 => Ok(GgufValue::F64(f64::from_bits(cur.read_u64()?))),
         other => Err(NyrakError::InvalidData {
             context: "gguf::read_value",
+            message: format!("unknown GGUF metadata type id {other}"),
+        }),
+    }
+}
+
+fn stream_read_u8<R: Read>(r: &mut R) -> Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn stream_read_u16<R: Read>(r: &mut R) -> Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn stream_read_u32<R: Read>(r: &mut R) -> Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn stream_read_u64<R: Read>(r: &mut R) -> Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn stream_read_string<R: Read>(r: &mut R) -> Result<String> {
+    let len = usize::try_from(stream_read_u64(r)?).map_err(|_| NyrakError::InvalidData {
+        context: "gguf::stream_read_string",
+        message: "string length exceeds usize".to_string(),
+    })?;
+    if len > 64 * 1024 * 1024 {
+        return Err(NyrakError::InvalidData {
+            context: "gguf::stream_read_string",
+            message: format!("string length ({len}) exceeds safety limit"),
+        });
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|err| NyrakError::InvalidData {
+        context: "gguf::stream_read_string",
+        message: format!("invalid UTF-8: {err}"),
+    })
+}
+
+fn stream_read_value<R: Read>(r: &mut R, type_id: u32) -> Result<GgufValue> {
+    match type_id {
+        0 => Ok(GgufValue::U8(stream_read_u8(r)?)),
+        1 => Ok(GgufValue::I8(stream_read_u8(r)? as i8)),
+        2 => Ok(GgufValue::U16(stream_read_u16(r)?)),
+        3 => Ok(GgufValue::I16(stream_read_u16(r)? as i16)),
+        4 => Ok(GgufValue::U32(stream_read_u32(r)?)),
+        5 => Ok(GgufValue::I32(stream_read_u32(r)? as i32)),
+        6 => Ok(GgufValue::F32(f32::from_bits(stream_read_u32(r)?))),
+        7 => Ok(GgufValue::Bool(stream_read_u8(r)? != 0)),
+        8 => Ok(GgufValue::String(stream_read_string(r)?)),
+        9 => {
+            let elem_type = stream_read_u32(r)?;
+            let len = usize::try_from(stream_read_u64(r)?).map_err(|_| NyrakError::InvalidData {
+                context: "gguf::stream_read_value",
+                message: "array length exceeds usize".to_string(),
+            })?;
+            if len > 10_000_000 {
+                return Err(NyrakError::InvalidData {
+                    context: "gguf::stream_read_value",
+                    message: format!("array length ({len}) exceeds safety limit"),
+                });
+            }
+            let mut items = Vec::with_capacity(len.min(4096));
+            for _ in 0..len {
+                items.push(stream_read_value(r, elem_type)?);
+            }
+            Ok(GgufValue::Array(items))
+        }
+        10 => Ok(GgufValue::U64(stream_read_u64(r)?)),
+        11 => Ok(GgufValue::I64(stream_read_u64(r)? as i64)),
+        12 => Ok(GgufValue::F64(f64::from_bits(stream_read_u64(r)?))),
+        other => Err(NyrakError::InvalidData {
+            context: "gguf::stream_read_value",
             message: format!("unknown GGUF metadata type id {other}"),
         }),
     }

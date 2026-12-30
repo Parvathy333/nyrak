@@ -44,6 +44,21 @@ pub trait Model {
     /// Runs a single-token autoregressive step at position `pos` and writes logits into `out_logits`.
     fn forward_token(&mut self, token_id: usize, pos: usize, out_logits: &mut [f32]) -> Result<()>;
 
+    /// Runs a single-token step, optionally skipping the final norm and vocabulary projection.
+    ///
+    /// During prompt prefill, only the final prompt position needs logits — skipping the LM head
+    /// on earlier tokens avoids millions of wasted MACs (e.g. `[2048, 32000]` on TinyLlama).
+    fn forward_token_with_logits(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        let _ = compute_logits;
+        self.forward_token(token_id, pos, out_logits)
+    }
+
     /// Resets any internal KV cache / transient state for a fresh generation.
     fn reset(&mut self);
 }

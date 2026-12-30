@@ -133,6 +133,20 @@ impl<B: Backend> GptModel<B> {
                 got: format!("{} layers", weights.layers.len()),
             });
         }
+        let min_pos = config
+            .context_len
+            .checked_mul(config.hidden_dim)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GptModel::from_weights",
+                message: "position embedding dimensions overflow".to_string(),
+            })?;
+        if weights.pos_emb.len() < min_pos {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GptModel::from_weights",
+                expected: format!("pos_emb len >= {min_pos}"),
+                got: format!("pos_emb len {}", weights.pos_emb.len()),
+            });
+        }
         let state = GptState::new(&config);
         Ok(Self {
             config,
@@ -289,6 +303,16 @@ impl<B: Backend> Model for GptModel<B> {
     }
 
     fn forward_token(&mut self, token_id: usize, pos: usize, out_logits: &mut [f32]) -> Result<()> {
+        self.forward_token_with_logits(token_id, pos, true, out_logits)
+    }
+
+    fn forward_token_with_logits(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
         if pos >= self.config.context_len {
             return Err(NyrakError::OutOfBounds {
                 context: "GptModel::forward_token",
@@ -296,7 +320,7 @@ impl<B: Backend> Model for GptModel<B> {
                 len: self.config.context_len,
             });
         }
-        if out_logits.len() != self.config.vocab_size {
+        if compute_logits && out_logits.len() != self.config.vocab_size {
             return Err(NyrakError::ShapeMismatch {
                 context: "GptModel::forward_token",
                 expected: format!("out_logits len {}", self.config.vocab_size),
@@ -382,6 +406,10 @@ impl<B: Backend> Model for GptModel<B> {
             for i in 0..dim {
                 self.state.x[i] += self.state.xb2[i];
             }
+        }
+
+        if !compute_logits {
+            return Ok(());
         }
 
         // 6. Final LayerNorm + output projection

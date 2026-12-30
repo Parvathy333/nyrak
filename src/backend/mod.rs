@@ -3,7 +3,7 @@ pub mod pool;
 pub mod simd;
 
 use crate::error::Result;
-use crate::quant::{Q4_0Matrix, Q8_0Matrix};
+use crate::quant::{Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Matrix};
 
 /// Hardware/kernel abstraction separating model architectures from execution kernels.
 pub trait Backend {
@@ -17,6 +17,12 @@ pub trait Backend {
 
     /// Quantized matrix-vector multiply: `y = W_q4 * x`.
     fn matvec_q4_0(&self, w: &Q4_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()>;
+
+    /// Quantized matrix-vector multiply: `y = W_q4_k * x`.
+    fn matvec_q4_k(&self, w: &Q4KMatrix, x: &[f32], y: &mut [f32]) -> Result<()>;
+
+    /// Quantized matrix-vector multiply: `y = W_q6_k * x`.
+    fn matvec_q6_k(&self, w: &Q6KMatrix, x: &[f32], y: &mut [f32]) -> Result<()>;
 
     /// Matrix-matrix multiply: `c[m, n] = sum_k a[m, k] * b[k, n]`.
     fn matmul(

@@ -1,4 +1,4 @@
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile};
 
 /// Host hardware snapshot used for preflight checks and auto-tuning.
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +31,8 @@ pub enum FitVerdict {
     TightFit,
     /// Estimated memory exceeds available RAM on this machine.
     TooLargeForRam,
+    /// Model architecture is not yet supported by Nyrak's runtime registry.
+    UnsupportedArch,
 }
 
 impl FitVerdict {
@@ -39,6 +41,7 @@ impl FitVerdict {
             Self::FitsComfortably => "FITS_COMFORTABLY",
             Self::TightFit => "TIGHT_FIT",
             Self::TooLargeForRam => "TOO_LARGE_FOR_RAM",
+            Self::UnsupportedArch => "UNSUPPORTED_ARCH",
         }
     }
 }
@@ -49,6 +52,7 @@ pub struct PreflightReport {
     pub architecture: String,
     pub arch_supported: bool,
     pub tensor_count: usize,
+    pub file_weight_bytes: u64,
     pub weight_bytes: u64,
     pub kv_cache_bytes: u64,
     pub overhead_bytes: u64,
@@ -60,7 +64,7 @@ pub struct PreflightReport {
 }
 
 impl PreflightReport {
-    /// Analyzes a parsed GGUF file against host hardware capabilities without loading all weights.
+    /// Analyzes a parsed GGUF header against host hardware without loading tensor payloads.
     pub fn analyze(gguf: &GgufFile, host: HostInfo) -> Self {
         let architecture = gguf
             .architecture()
@@ -71,24 +75,63 @@ impl PreflightReport {
             "llama" | "mistral" | "tinyllama" | "smollm" | "qwen2" | "qwen3" | "gpt2" | "gpt"
         );
 
+        // Track both on-disk tensor bytes and estimated in-RAM loaded bytes.
+        let mut file_weight_bytes = 0u64;
         let mut weight_bytes = 0u64;
         let mut unsupported_tensors = 0usize;
+        let mut expanded_tensors = 0usize;
+
         for t in &gguf.tensors {
-            match t.byte_size() {
-                Ok(Some(sz)) => weight_bytes = weight_bytes.saturating_add(sz as u64),
-                _ => unsupported_tensors += 1,
+            if let Ok(Some(sz)) = t.byte_size() {
+                file_weight_bytes = file_weight_bytes.saturating_add(sz as u64);
+            }
+            let numel = t.numel().unwrap_or(0) as u64;
+            match t.dtype {
+                GgmlType::F32 => weight_bytes = weight_bytes.saturating_add(numel.saturating_mul(4)),
+                // Kept directly quantized in RAM (scale stored as f32).
+                GgmlType::Q8_0 => {
+                    let blocks = numel / 32;
+                    weight_bytes = weight_bytes.saturating_add(blocks.saturating_mul(36));
+                }
+                GgmlType::Q4_0 => {
+                    let blocks = numel / 32;
+                    weight_bytes = weight_bytes.saturating_add(blocks.saturating_mul(20));
+                }
+                GgmlType::Q4K => {
+                    let blocks = numel / 256;
+                    weight_bytes = weight_bytes
+                        .saturating_add(blocks.saturating_mul(std::mem::size_of::<crate::quant::Q4KBlock>() as u64));
+                }
+                GgmlType::Q6K => {
+                    let blocks = numel / 256;
+                    weight_bytes = weight_bytes
+                        .saturating_add(blocks.saturating_mul(std::mem::size_of::<crate::quant::Q6KBlock>() as u64));
+                }
+                // Currently expanded to FP32 on load.
+                GgmlType::F16 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
+                    expanded_tensors += 1;
+                    weight_bytes = weight_bytes.saturating_add(numel.saturating_mul(4));
+                }
+                _ => {
+                    unsupported_tensors += 1;
+                    if let Ok(Some(sz)) = t.byte_size() {
+                        weight_bytes = weight_bytes.saturating_add(sz as u64);
+                    }
+                }
             }
         }
 
-        let prefix = if arch_supported {
-            architecture.as_str()
-        } else {
-            "llama"
-        };
+        // Always read metadata from the model's OWN architecture prefix first — never lie with "llama" fallback on unsupported archs.
         let get_u = |suffix: &str| -> Option<usize> {
             gguf.metadata
-                .get(&format!("{prefix}.{suffix}"))
-                .or_else(|| gguf.metadata.get(&format!("llama.{suffix}")))
+                .get(&format!("{architecture}.{suffix}"))
+                .or_else(|| {
+                    if arch_supported {
+                        gguf.metadata.get(&format!("llama.{suffix}"))
+                    } else {
+                        None
+                    }
+                })
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
         };
@@ -107,18 +150,32 @@ impl PreflightReport {
             .saturating_mul(kv_dim as u64)
             .saturating_mul(2 * 4);
 
-        // Scratch buffers + tokenizer + OS/process safety margin.
         let overhead_bytes = 64 * 1024 * 1024u64;
         let total_estimated_bytes = weight_bytes
             .saturating_add(kv_cache_bytes)
             .saturating_add(overhead_bytes);
 
-        let verdict = classify_fit(total_estimated_bytes, host.avail_ram_bytes, host.total_ram_bytes);
+        let mem_verdict =
+            classify_fit(total_estimated_bytes, host.avail_ram_bytes, host.total_ram_bytes);
+        let verdict = if !arch_supported {
+            FitVerdict::UnsupportedArch
+        } else {
+            mem_verdict
+        };
 
         let mut recommendations = Vec::new();
         if !arch_supported {
             recommendations.push(format!(
-                "Architecture '{architecture}' is not yet registered in load_model_auto."
+                "Architecture '{architecture}' is not yet implemented in load_model_auto."
+            ));
+            recommendations.push(format!(
+                "Memory fit estimate (if supported later): {}.",
+                mem_verdict.as_str()
+            ));
+        }
+        if expanded_tensors > 0 {
+            recommendations.push(format!(
+                "{expanded_tensors} tensor(s) (F16/Q5_0/Q5_1) expand to FP32 on load; estimated RAM reflects decoded size."
             ));
         }
         if unsupported_tensors > 0 {
@@ -126,21 +183,26 @@ impl PreflightReport {
                 "{unsupported_tensors} tensor(s) use a quantization layout not yet decoded natively (currently F32/F16/Q8_0/Q4_0/Q5_0/Q5_1/Q4_K/Q6_K)."
             ));
         }
-        match verdict {
-            FitVerdict::FitsComfortably => {
-                recommendations.push("Safe to run on this machine with full native precision.".to_string());
-            }
-            FitVerdict::TightFit => {
-                recommendations.push(
-                    "Close heavy background apps or prefer a Q4_0 variant for extra RAM headroom."
-                        .to_string(),
-                );
-            }
-            FitVerdict::TooLargeForRam => {
-                recommendations.push(
-                    "Use a smaller parameter count, Q4_0 quantization, or run on a machine with more RAM."
-                        .to_string(),
-                );
+        if arch_supported {
+            match verdict {
+                FitVerdict::FitsComfortably => {
+                    recommendations.push(
+                        "Safe to run on this machine with native quantized storage.".to_string(),
+                    );
+                }
+                FitVerdict::TightFit => {
+                    recommendations.push(
+                        "Close heavy background apps or prefer a Q4_0 / Q4_K variant for extra RAM headroom."
+                            .to_string(),
+                    );
+                }
+                FitVerdict::TooLargeForRam => {
+                    recommendations.push(
+                        "Use a smaller parameter count, stronger quantization, or a machine with more RAM."
+                            .to_string(),
+                    );
+                }
+                FitVerdict::UnsupportedArch => {}
             }
         }
 
@@ -148,6 +210,7 @@ impl PreflightReport {
             architecture,
             arch_supported,
             tensor_count: gguf.tensors.len(),
+            file_weight_bytes,
             weight_bytes,
             kv_cache_bytes,
             overhead_bytes,
@@ -177,10 +240,11 @@ impl PreflightReport {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "null".to_string());
         format!(
-            "{{\"architecture\":\"{}\",\"arch_supported\":{},\"tensor_count\":{},\"weight_bytes\":{},\"kv_cache_bytes\":{},\"overhead_bytes\":{},\"total_estimated_bytes\":{},\"context_len\":{},\"logical_threads\":{},\"total_ram_bytes\":{total_ram},\"avail_ram_bytes\":{avail_ram},\"verdict\":\"{}\",\"recommendations\":[{}]}}",
+            "{{\"architecture\":\"{}\",\"arch_supported\":{},\"tensor_count\":{},\"file_weight_bytes\":{},\"weight_bytes\":{},\"kv_cache_bytes\":{},\"overhead_bytes\":{},\"total_estimated_bytes\":{},\"context_len\":{},\"logical_threads\":{},\"total_ram_bytes\":{total_ram},\"avail_ram_bytes\":{avail_ram},\"verdict\":\"{}\",\"recommendations\":[{}]}}",
             escape_json(&self.architecture),
             self.arch_supported,
             self.tensor_count,
+            self.file_weight_bytes,
             self.weight_bytes,
             self.kv_cache_bytes,
             self.overhead_bytes,

@@ -82,7 +82,14 @@ where
     let gamma = gamma.max(1);
     let vocab_size = target.config().vocab_size;
     let max_ctx = draft.config().context_len.min(target.config().context_len);
-    let prefill_len = prompt_tokens.len().min(max_ctx);
+    if prompt_tokens.len() > max_ctx {
+        return Err(NyrakError::OutOfBounds {
+            context: "generate_speculative (prompt exceeds context_len)",
+            index: prompt_tokens.len(),
+            len: max_ctx,
+        });
+    }
+    let prefill_len = prompt_tokens.len();
 
     let mut draft_logits = vec![0.0f32; vocab_size];
     let mut target_logits = vec![0.0f32; vocab_size];
@@ -97,10 +104,11 @@ where
     target.reset();
     let start = Instant::now();
 
-    // Prefill both models on the shared prompt.
+    // Prefill both models on the shared prompt (skip LM-head logits except on the last token).
     for (pos, &tok) in prompt_tokens[..prefill_len].iter().enumerate() {
-        draft.forward_token(tok, pos, &mut draft_logits)?;
-        target.forward_token(tok, pos, &mut target_logits)?;
+        let need_logits = pos + 1 == prefill_len;
+        draft.forward_token_with_logits(tok, pos, need_logits, &mut draft_logits)?;
+        target.forward_token_with_logits(tok, pos, need_logits, &mut target_logits)?;
         target_forward_calls += 1;
     }
 
