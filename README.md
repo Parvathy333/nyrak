@@ -3,43 +3,86 @@
 </p>
 
 <p align="center">
-  <strong>A portable, zero-dependency, hardware-aware CPU inference framework for LLMs and SLMs.</strong><br/>
-  Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD · Speculative Decoding · Zero Python, zero PyTorch, zero external crates.
+  <strong>A tiny, zero-dependency, hardware-aware CPU inference framework for open LLMs and SLMs.</strong><br/>
+  Single ~816 KiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
 </p>
 
 <p align="center">
-  <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
+  <a href="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/Parvathy333/nyrak/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Parvathy333/nyrak?color=c9623b" /></a>
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Version" src="https://img.shields.io/badge/release-v0.2.1-c9623b" />
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-816.0%20KiB%20(with%20UI)-38bdf8" />
   <img alt="Tests" src="https://img.shields.io/badge/tests-36%20passed-22c55e" />
-  <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA%20int8-a855f7" />
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-64748b" />
+  <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-38bdf8" />
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
+
+<p align="center">
+  <a href="https://github.com/Parvathy333/nyrak/releases/latest"><strong>Download Latest Release</strong></a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#cli-reference">CLI Reference</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+---
+
+## Download & Run in 60 Seconds
+
+No Python, no PyTorch, no Rust toolchain, and no external API keys required.
+
+| Platform | Binary | Quick Start |
+| :--- | :--- | :--- |
+| **Windows (x86_64)** | [`nyrak-windows-x86_64.exe`](https://github.com/Parvathy333/nyrak/releases/latest) | `.\nyrak-windows-x86_64.exe ui --port 8787 --models .\models` |
+| **Linux (x86_64)** | [`nyrak-linux-x86_64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-linux-x86_64 && ./nyrak-linux-x86_64 ui --port 8787 --models ./models` |
+| **macOS (Apple Silicon)** | [`nyrak-macos-arm64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-macos-arm64 && ./nyrak-macos-arm64 ui --port 8787 --models ./models` |
+
+1. Download the binary for your OS from **[Releases](https://github.com/Parvathy333/nyrak/releases/latest)**.
+2. Create a `models` folder next to it and place any compatible open-weight **`.gguf`** model inside.
+3. Run the command above and open **http://127.0.0.1:8787/** in your browser.
+
+> **Verify downloads (optional):** Every automated release includes **`SHA256SUMS.txt`**.
+> - **Windows PowerShell:** `Get-FileHash .\nyrak-windows-x86_64.exe -Algorithm SHA256`
+> - **Linux / macOS:** `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 <file>`)
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="assets/nyrak-ui-preview.png" alt="Nyrak Offline Web UI — warm-charcoal workspace showing Models folder, System fit, Speed check, aligned stats strip, and prompt runner" width="100%" />
+</p>
+
+The built-in web UI runs **100% offline** (strictly bound to `127.0.0.1`, zero CDNs or tracking) and starts with a smooth slide-up welcome screen displaying your detected CPU/RAM snapshot. Switch between **Run**, **Two-model test** (speculative decoding), and **Memory report** (with copyable JSON) or simulate **Edge / Laptop / Desktop / Workstation** hardware profiles right from the top bar.
 
 ---
 
 ## Why Nyrak?
 
-Most inference engines either pull in giant dependency trees or crash with out-of-memory errors when you point them at a model that doesn't fit your machine. **Nyrak** is designed as a tiny, self-contained **library + CLI framework** that adapts automatically to both the **model** and the **host hardware** — from an 8 GB laptop to a high-core workstation.
+Most inference engines either pull in large dependency trees or crash with out-of-memory errors when a model exceeds your machine's RAM. **Nyrak** is built as a single, self-contained **library + CLI + offline UI** that adapts automatically to both the **model** and the **host computer**:
 
-> **0 external crates · 816.0 KiB release binary (with embedded offline UI) · GGUF v2/v3 · Direct `Q8_0`, `Q4_0`, `Q4_K` & `Q6_K` execution · Exact greedy speculative decoding**
+- **Zero external crates** — pure Rust `std` only (`Cargo.toml` has no `[dependencies]` section).
+- **Hardware-aware preflight (`nyrak doctor`)** — estimates exact weight + KV-cache + overhead footprint *before* allocating memory and reports `FITS_COMFORTABLY`, `TIGHT_FIT`, `TOO_LARGE_FOR_RAM`, or `UNSUPPORTED_ARCH`.
+- **Runtime `AVX2 + FMA` SIMD** — integer `maddubs` kernels for `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K`, 8-wide FP32 dot products, and automatic portable scalar fallback on ARM / older x86 CPUs.
+- **Exact greedy speculative decoding** — a small draft model proposes `gamma` tokens ahead while the target model verifies prefixes and resyncs KV caches on mismatch, guaranteeing **token-for-token identical** greedy output.
+- **Built-in `autotune` & lock-free `SpinPool`** — probes thread counts on the host CPU to catch hybrid P/E-core slowdowns.
+- **First-class `--json` telemetry** — machine-readable JSON output for `doctor`, `run`, and `speculate`.
 
 ---
 
-## Key Features
+## Supported Models & Quantization Formats
 
-- **Runtime-Detected `AVX2 + FMA` SIMD Kernels** — 8-wide vectorized dot products for `FP32`, `Q8_0`, and `Q4_0` (unpacking INT8 and 4-bit nibbles directly inside 256-bit registers) with automatic safe scalar fallback on ARM / older x86 / WASM CPUs.
-- **Direct Quantized RAM Storage & Wide GGUF Support** — safe streaming GGUF v2/v3 parser with strict magic, alignment, overflow, and bounds validation. Keeps **`Q8_0`**, **`Q4_0`**, **`Q4_K`**, and **`Q6_K`** compressed in RAM with dedicated AVX2+FMA integer kernels, and decodes **`F32`**, IEEE **`F16`**, **`Q5_0`**, and **`Q5_1`** tensors.
-- **Auto-Adapting Multi-Architecture Registry** — `load_model_auto()` reads `general.architecture` from GGUF metadata and dispatches cleanly with zero manual flags:
-  - **`LlamaModel`**: `llama`, `mistral`, `tinyllama`, `smollm`, `qwen2`, `qwen3` (RMSNorm, SwiGLU, GQA, KV cache, auto-selected `interleaved` or `neox` RoPE).
-  - **`GptModel`**: `gpt2`, `gpt` (LayerNorm with weight + bias, learned positional embeddings, combined QKV, exact `erf`-based GELU, KV cache).
-- **Exact Greedy Speculative Decoding** — draft model proposes `gamma` tokens ahead; target model verifies each prefix, resyncs KV caches on mismatch, guarantees **token-for-token identical** output to target-only decoding, and reports acceptance rate + timing.
-- **Offline Web UI (`nyrak ui`)** — calm warm-charcoal interface with a smooth slide-up welcome screen, larger readable typography, live streaming tokens, hardware profile simulator (`Edge` / `Laptop` / `Desktop` / `Workstation`), two-model speculative runner, CPU speed check, and `Memory report` with copyable JSON — served strictly on `127.0.0.1` with zero external CDN dependencies.
-- **Preflight `nyrak doctor`** — checks host RAM (Windows `GlobalMemoryStatusEx` / Linux `/proc/meminfo`) and logical threads against the model's exact weight + KV-cache footprint and prints `FITS_COMFORTABLY` / `TIGHT_FIT` / `TOO_LARGE_FOR_RAM` / `UNSUPPORTED_ARCH` **before** allocation.
-- **Built-in `nyrak autotune` & Persistent Thread Pool** — probes thread counts directly on the host CPU (catching hybrid P/E-core slowdowns) and ships a zero-dependency reusable `ThreadPool`.
-- **First-Class `--json` Telemetry** — structured machine-readable JSON on `doctor`, `run`, and `speculate` for eval harnesses, CI pipelines, dashboards, and tool embedding.
-- **Pure-Rust BPE Tokenizer & Sampler** — score-based BPE from `tokenizer.ggml.*` metadata (`▁` spacing + `<0xXX>` byte fallback) + greedy, `temperature`, `top-k`, and `top-p` with deterministic xorshift64 PRNG.
+Nyrak reads `general.architecture` from GGUF metadata and dispatches automatically with zero manual flags.
+
+| Category | Supported | Notes |
+| :--- | :--- | :--- |
+| **Llama-family** | `llama`, `mistral`, `tinyllama`, `smollm`, `qwen2`, `qwen3` | RMSNorm, SwiGLU, GQA, KV cache, auto-selected `interleaved` or `neox` RoPE |
+| **GPT-family** | `gpt2`, `gpt` | LayerNorm (weight + bias), learned positional embeddings, combined QKV, exact `erf` GELU |
+| **Direct quantized RAM** | `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K` | Kept compressed in RAM with dedicated `AVX2+FMA` integer kernels *(see scope note below)* |
+| **Decoded on load** | `F32`, `F16`, `Q5_0`, `Q5_1` | Validated and expanded to `F32` cleanly |
+| **Tokenizers** | `SentencePiece`, `GPT-2 ByteLevel BPE` | Pure-Rust BPE from `tokenizer.ggml.*` metadata with byte fallback |
+
+> **Scope honesty:** Nyrak runs **open-weight `.gguf` models** locally on CPU (it does not run closed paid APIs like GPT-5/Claude, and does not have a CUDA/Vulkan backend yet). `Q4_K` and `Q6_K` kernels are verified by unit tests against scalar reference math and have **not yet been validated on-disk against large `Q4_K_M` checkpoints** locally — community testing and issue reports are very welcome!
 
 ---
 
@@ -47,7 +90,7 @@ Most inference engines either pull in giant dependency trees or crash with out-o
 
 Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-only**, release build, **0 external crates**):
 
-### `AVX2 + FMA` Integer `maddubs` + Lock-Free `SpinPool` (`nyrak bench`)
+### Matrix-Vector Kernels (`nyrak bench`)
 
 | Shape | FP32 (1T) | Q8_0 (1T) | Q4_0 (1T) | Q8_0 (4T SpinPool) | Q4_0 (4T SpinPool) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -55,7 +98,7 @@ Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-onl
 | **`4096 × 4096`** | `4.019 ms` (`8.35 GFLOP/s`) | `2.014 ms` (`16.66 GFLOP/s`) | `1.957 ms` (`17.14 GFLOP/s`) | **`1.050 ms` (`31.96 GFLOP/s`)** | **`0.568 ms` (`59.05 GFLOP/s`)** |
 | **`32000 × 2048`** *(LM head)* | `17.096 ms` (`7.67 GFLOP/s`) | `6.697 ms` (`19.57 GFLOP/s`) | `4.321 ms` (`30.34 GFLOP/s`) | **`3.999 ms` (`32.78 GFLOP/s`)** | **`2.780 ms` (`47.14 GFLOP/s`)** |
 
-### End-to-End Real Model Inference (`stories15M`, 60 tokens, greedy)
+### End-to-End Inference (`stories15M`, 60 tokens, greedy)
 
 | Model | Weights in RAM | v0.1.0 (FP32 SIMD) | Current (`int8 AVX2 + SpinPool`) | Speedup |
 | :--- | :--- | :--- | :--- | :--- |
@@ -63,9 +106,9 @@ Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-onl
 | **`stories15M-q4_0.gguf` (1T)** | `18.95 MiB` | `228.14 tok/s` (`0.26 s`) | **`381.64 tok/s` (`0.16 s`)** | **1.67× faster** |
 | **`stories15M-q4_0.gguf` (4T)** | `18.95 MiB` | `228.14 tok/s` (`0.26 s`) | **`649.50 tok/s` (`0.09 s`)** | **2.85× faster** |
 
-### Speculative Decoding Verification (`stories15M-q4_0` → `stories15M-q8_0`, `gamma = 4`)
+### Speculative Decoding (`stories15M-q4_0` → `stories15M-q8_0`, `gamma = 4`)
 - **Accepted drafts:** `45 / 62` (**`72.6%`**)
-- **Output:** Token-for-token identical to running the target model alone with greedy decoding.
+- **Correctness:** Token-for-token identical to running the target model alone with greedy decoding.
 
 ---
 
@@ -73,7 +116,7 @@ Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-onl
 
 ```mermaid
 flowchart LR
-    F["GGUF v2/v3 File<br/>(F32 · F16 · Q8_0 · Q4_0 · Q4_K · Q6_K)"] --> G["Safe GGUF Loader<br/>src/gguf.rs"]
+    F["GGUF v2/v3 File<br/>(F32 · F16 · Q8_0 · Q4_0 · Q4_K · Q6_K)"] --> G["Streaming GGUF Loader<br/>src/gguf.rs"]
     G --> D["Preflight Doctor<br/>RAM + KV Cache Check"]
     G --> R["Auto-Adapting Registry<br/>src/registry.rs"]
     G --> T["BPE Tokenizer<br/>src/tokenizer.rs"]
@@ -82,54 +125,47 @@ flowchart LR
     L --> B["Backend Trait<br/>AVX2+FMA SIMD / Scalar Fallback"]
     P --> B
     B --> S["Sampler / Speculative Engine<br/>src/sampler.rs · src/speculate.rs"]
-    S --> O["Streaming CLI · REPL · --json Telemetry"]
+    S --> O["Offline Web UI · CLI · --json Telemetry"]
 ```
 
 ---
 
 ## Quick Start
 
-### Option 1 — Download Prebuilt Binary (No Rust Required)
-Download `nyrak-windows-x86_64.exe` from the [Releases](https://github.com/Parvathy333/nyrak/releases) page, drop any compatible `.gguf` model into a `models` folder next to it, and run:
-```powershell
-.\nyrak-windows-x86_64.exe ui --port 8787 --models .\models
-```
-Then open **http://127.0.0.1:8787/** in your browser.
-
-### Option 2 — Build & Test from Source
-```powershell
+### Build from Source
+```bash
 git clone https://github.com/Parvathy333/nyrak.git
 cd nyrak
-cargo test --locked --offline
-cargo build --release --locked --offline
+cargo test --locked
+cargo build --release --locked
 ```
 
-### CLI Commands
-```powershell
-# Launch the offline Nyrak Studio Web UI (loopback-only at http://127.0.0.1:8787/)
-.\target\release\nyrak.exe ui --port 8787 --models .\models
+### CLI Reference
+```bash
+# Launch the offline Web UI (loopback-only at http://127.0.0.1:8787/)
+nyrak ui --port 8787 --models ./models
 
-# Runtime capabilities & host hardware snapshot
-.\target\release\nyrak.exe info
+# Show host CPU, SIMD kernel, and memory capabilities
+nyrak info
 
 # Inspect & preflight any GGUF model before loading
-.\target\release\nyrak.exe inspect path\to\model.gguf
-.\target\release\nyrak.exe doctor  path\to\model.gguf
-.\target\release\nyrak.exe doctor  path\to\model.gguf --json
+nyrak inspect path/to/model.gguf
+nyrak doctor  path/to/model.gguf
+nyrak doctor  path/to/model.gguf --json
 
-# One-shot streaming generation (auto-detects architecture, RoPE & quant)
-.\target\release\nyrak.exe run path\to\model.gguf -p "Once upon a time" -n 60 --temp 0.0
-.\target\release\nyrak.exe run path\to\model.gguf -p "Once upon a time" -n 60 --json
+# Streaming generation (auto-detects architecture, RoPE, and quant)
+nyrak run path/to/model.gguf -p "Once upon a time" -n 60 --temp 0.0 --threads 4
+nyrak run path/to/model.gguf -p "Once upon a time" -n 60 --json
 
 # Interactive REPL (loads the model once)
-.\target\release\nyrak.exe chat path\to\model.gguf -n 80 --temp 0.7
+nyrak chat path/to/model.gguf -n 80 --temp 0.7 --threads 4
 
 # Exact greedy speculative decoding (draft + target sharing the same tokenizer)
-.\target\release\nyrak.exe speculate path\to\draft.gguf path\to\target.gguf -p "Once upon a time" -n 60 --gamma 4 --json
+nyrak speculate draft.gguf target.gguf -p "Once upon a time" -n 60 --gamma 4 --threads 4 --json
 
 # Host CPU thread autotuning & micro-benchmarks
-.\target\release\nyrak.exe autotune
-.\target\release\nyrak.exe bench
+nyrak autotune
+nyrak bench
 ```
 
 ### Embed as a Rust Library
@@ -156,8 +192,14 @@ println!("\n{:.2} tok/s", stats.tokens_per_sec());
 ## Project Structure
 
 ```text
+.github/
+├── workflows/
+│   ├── ci.yml                # Cross-platform CI (Linux, Windows, macOS)
+│   └── release.yml           # Automated multi-OS release builds + SHA256SUMS.txt
+└── ISSUE_TEMPLATE/           # Bug report & feature request forms
 assets/
-└── nyrak-banner.svg          # Hero banner
+├── nyrak-banner.svg          # Hero banner
+└── nyrak-ui-preview.png      # Real offline Web UI screenshot
 src/
 ├── adapt.rs                  # Hardware profile detection, simulation & adaptation planner
 ├── error.rs                  # Unified NyrakError type
@@ -181,28 +223,31 @@ src/
 ├── server.rs                 # Loopback-only HTTP/SSE server with model caching & path guards
 ├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
 ├── lib.rs                    # Public library API
-└── main.rs                   # CLI: ui · info · inspect · doctor · run · speculate · chat · autotune · bench
-tests/
-├── core_tests.rs             # Math kernels & shape validation (10 tests)
-├── gguf_tests.rs             # GGUF v2/v3 parsing & safety checks (3 tests)
-├── e2e_tests.rs              # Tokenizer, GPT-2 BPE, sampler, Llama & registry (6 tests)
-├── framework_tests.rs        # Q4_0, GptModel & auto-dispatch registry (3 tests)
-├── doctor_pool_tests.rs      # Preflight doctor, JSON & thread pool (3 tests)
-├── speculate_tests.rs        # SIMD equivalence & exact speculative decoding (2 tests)
-├── phase1_perf_tests.rs      # int8 AVX2, Q4_K/Q6_K, SpinPool & safety regressions (6 tests)
-└── studio_tests.rs           # Adaptation scaling, path guard & JSON parser (3 tests)
+└── main.rs                   # CLI entry point
+tests/                        # 36 unit & integration tests across 8 test files
+CHANGELOG.md                  # Release history
+CONTRIBUTING.md               # Contribution guidelines
+SECURITY.md                   # Local trust boundary & security reporting
+LICENSE                       # MIT License
 ```
 
 ---
 
-## Current Scope & Future Directions
+## Current Limitations & Roadmap
 
-- **CPU-only today** (no CUDA / Vulkan / GPU backend yet).
-- **Direct quantized runtime storage** covers `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` (note: `Q4_K` and `Q6_K` kernels are verified by unit tests against scalar reference math and have not yet been tested against an on-disk `Q4_K_M` GGUF locally). `Q5_0` and `Q5_1` decode cleanly to FP32 on load.
-- Planned next explorations: verifying `Q4_K`/`Q6_K` on real large GGUF checkpoints, additional GGUF architectures, and optional GPU backends.
+- **CPU-only today** — no CUDA, Metal, or Vulkan GPU backend yet.
+- **macOS RAM detection** — Windows (`GlobalMemoryStatusEx`) and Linux (`/proc/meminfo`) are supported; macOS currently reports memory as unknown in `doctor` (still runs models normally).
+- **Next explorations** — verifying `Q4_K` / `Q6_K` on real large checkpoints, ARM64 NEON SIMD kernels, macOS `sysctl` RAM detection, and additional GGUF architectures.
 
 ---
 
+## Contributing, Security & License
+
+- Found a bug or benchmark result to share? Open an [Issue](https://github.com/Parvathy333/nyrak/issues/new/choose).
+- Want to contribute? Read [CONTRIBUTING.md](CONTRIBUTING.md) first (please keep **zero external crates**).
+- Security model & reporting: see [SECURITY.md](SECURITY.md).
+- Released under the [MIT License](LICENSE).
+
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>816.0 KiB</strong> · <strong>36/36 tests passing</strong>
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>36/36 tests passing</strong> · Windows · Linux · macOS
 </p>

@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a crash, incorrect output, UI glitch, or model loading problem.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Download or build Nyrak v0.2.2
+        2. Run `nyrak doctor model.gguf` or launch `nyrak ui`
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Model & command
+      description: Model filename/quantization (e.g. TinyLlama-1.1B-Q4_K_M.gguf) and exact command or UI action.
+  - type: textarea
+    id: env
+    attributes:
+      label: System info
+      description: Paste output of `nyrak info` if available (OS, CPU, RAM).

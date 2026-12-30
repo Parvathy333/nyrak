@@ -1,6 +1,6 @@
 [package]
 name = "nyrak"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Nyrak — modular, zero-dependency pure-Rust CPU inference framework for LLMs and SLMs"
 license = "MIT"
