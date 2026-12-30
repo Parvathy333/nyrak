@@ -21,8 +21,7 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#cli-reference">CLI Reference</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="#cli-reference">CLI Reference</a>
 </p>
 
 ---
@@ -102,7 +101,7 @@ Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-onl
 
 ### End-to-End Inference (`stories15M`, 60 tokens, greedy)
 
-| Model | Weights in RAM | v0.1.0 (FP32 SIMD) | Current (`int8 AVX2 + SpinPool`) | Speedup |
+| Model | Weights in RAM | FP32 SIMD Baseline | Current (`int8 AVX2 + SpinPool`) | Speedup |
 | :--- | :--- | :--- | :--- | :--- |
 | **`stories15M-q8_0.gguf` (1T)** | `26.20 MiB` | `203.86 tok/s` (`0.29 s`) | **`408.22 tok/s` (`0.15 s`)** | **2.00× faster** |
 | **`stories15M-q4_0.gguf` (1T)** | `18.95 MiB` | `228.14 tok/s` (`0.26 s`) | **`381.64 tok/s` (`0.16 s`)** | **1.67× faster** |
@@ -227,7 +226,6 @@ src/
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI entry point
 tests/                        # 36 unit & integration tests across 8 test files
-CHANGELOG.md                  # Release history
 CONTRIBUTING.md               # Contribution guidelines
 SECURITY.md                   # Local trust boundary & security reporting
 LICENSE                       # MIT License
