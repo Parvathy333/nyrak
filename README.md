@@ -10,8 +10,8 @@
 <p align="center">
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Version" src="https://img.shields.io/badge/release-v0.2.0-b34720" />
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-~800%20KiB%20(with%20UI)-38bdf8" />
+  <img alt="Version" src="https://img.shields.io/badge/release-v0.2.1-c9623b" />
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-811.5%20KiB%20(with%20UI)-38bdf8" />
   <img alt="Tests" src="https://img.shields.io/badge/tests-36%20passed-22c55e" />
   <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA%20int8-a855f7" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-64748b" />
@@ -23,19 +23,20 @@
 
 Most inference engines either pull in giant dependency trees or crash with out-of-memory errors when you point them at a model that doesn't fit your machine. **Nyrak** is designed as a tiny, self-contained **library + CLI framework** that adapts automatically to both the **model** and the **host hardware** — from an 8 GB laptop to a high-core workstation.
 
-> **0 external crates · 454.5 KiB release binary · GGUF v2/v3 · Direct `Q8_0` & `Q4_0` execution · Exact greedy speculative decoding**
+> **0 external crates · 811.5 KiB release binary (with embedded offline UI) · GGUF v2/v3 · Direct `Q8_0`, `Q4_0`, `Q4_K` & `Q6_K` execution · Exact greedy speculative decoding**
 
 ---
 
 ## Key Features
 
 - **Runtime-Detected `AVX2 + FMA` SIMD Kernels** — 8-wide vectorized dot products for `FP32`, `Q8_0`, and `Q4_0` (unpacking INT8 and 4-bit nibbles directly inside 256-bit registers) with automatic safe scalar fallback on ARM / older x86 / WASM CPUs.
-- **Direct Quantized RAM Storage & Wide GGUF Support** — safe GGUF v2/v3 parser with strict magic, alignment, overflow, and bounds validation. Keeps **`Q8_0`** (3.56× smaller) and **`Q4_0`** (6.40× smaller) compressed in RAM, and decodes **`F32`**, IEEE **`F16`**, **`Q5_0`**, **`Q5_1`**, **`Q4_K`**, and **`Q6_K`** tensors.
+- **Direct Quantized RAM Storage & Wide GGUF Support** — safe streaming GGUF v2/v3 parser with strict magic, alignment, overflow, and bounds validation. Keeps **`Q8_0`**, **`Q4_0`**, **`Q4_K`**, and **`Q6_K`** compressed in RAM with dedicated AVX2+FMA integer kernels, and decodes **`F32`**, IEEE **`F16`**, **`Q5_0`**, and **`Q5_1`** tensors.
 - **Auto-Adapting Multi-Architecture Registry** — `load_model_auto()` reads `general.architecture` from GGUF metadata and dispatches cleanly with zero manual flags:
   - **`LlamaModel`**: `llama`, `mistral`, `tinyllama`, `smollm`, `qwen2`, `qwen3` (RMSNorm, SwiGLU, GQA, KV cache, auto-selected `interleaved` or `neox` RoPE).
   - **`GptModel`**: `gpt2`, `gpt` (LayerNorm with weight + bias, learned positional embeddings, combined QKV, exact `erf`-based GELU, KV cache).
 - **Exact Greedy Speculative Decoding** — draft model proposes `gamma` tokens ahead; target model verifies each prefix, resyncs KV caches on mismatch, guarantees **token-for-token identical** output to target-only decoding, and reports acceptance rate + timing.
-- **Preflight `nyrak doctor`** — checks host RAM (Windows `GlobalMemoryStatusEx` / Linux `/proc/meminfo`) and logical threads against the model's exact weight + KV-cache footprint and prints `FITS_COMFORTABLY` / `TIGHT_FIT` / `TOO_LARGE_FOR_RAM` **before** allocation.
+- **Offline Web UI (`nyrak ui`)** — calm warm-charcoal interface with a smooth slide-up welcome screen, larger readable typography, live streaming tokens, hardware profile simulator (`Edge` / `Laptop` / `Desktop` / `Workstation`), two-model speculative runner, CPU speed check, and `Memory report` with copyable JSON — served strictly on `127.0.0.1` with zero external CDN dependencies.
+- **Preflight `nyrak doctor`** — checks host RAM (Windows `GlobalMemoryStatusEx` / Linux `/proc/meminfo`) and logical threads against the model's exact weight + KV-cache footprint and prints `FITS_COMFORTABLY` / `TIGHT_FIT` / `TOO_LARGE_FOR_RAM` / `UNSUPPORTED_ARCH` **before** allocation.
 - **Built-in `nyrak autotune` & Persistent Thread Pool** — probes thread counts directly on the host CPU (catching hybrid P/E-core slowdowns) and ships a zero-dependency reusable `ThreadPool`.
 - **First-Class `--json` Telemetry** — structured machine-readable JSON on `doctor`, `run`, and `speculate` for eval harnesses, CI pipelines, dashboards, and tool embedding.
 - **Pure-Rust BPE Tokenizer & Sampler** — score-based BPE from `tokenizer.ggml.*` metadata (`▁` spacing + `<0xXX>` byte fallback) + greedy, `temperature`, `top-k`, and `top-p` with deterministic xorshift64 PRNG.
@@ -44,7 +45,7 @@ Most inference engines either pull in giant dependency trees or crash with out-o
 
 ## Benchmarks
 
-Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-only**, release build, **0 external crates**, **`550.5 KiB`** binary):
+Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-only**, release build, **0 external crates**):
 
 ### `AVX2 + FMA` Integer `maddubs` + Lock-Free `SpinPool` (`nyrak bench`)
 
@@ -178,7 +179,7 @@ src/
 ├── speculate.rs              # Exact greedy speculative decoding + KV resync
 ├── doctor.rs                 # Host RAM/CPU detection + preflight fit report + JSON
 ├── server.rs                 # Loopback-only HTTP/SSE server with model caching & path guards
-├── ui.html                   # Embedded offline web UI (warm-paper light theme)
+├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI: ui · info · inspect · doctor · run · speculate · chat · autotune · bench
 tests/
@@ -197,11 +198,11 @@ tests/
 ## Current Scope & Future Directions
 
 - **CPU-only today** (no CUDA / Vulkan / GPU backend yet).
-- **Direct quantized runtime storage** currently covers `Q8_0` and `Q4_0`; `Q4_K`, `Q6_K`, `Q5_0`, and `Q5_1` decode cleanly to FP32 on load.
-- Planned next explorations: direct `Q4_K` SIMD kernels, wiring the persistent `ThreadPool` for high-core workstation scaling, and additional GGUF architectures.
+- **Direct quantized runtime storage** covers `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` (note: `Q4_K` and `Q6_K` kernels are verified by unit tests against scalar reference math and have not yet been tested against an on-disk `Q4_K_M` GGUF locally). `Q5_0` and `Q5_1` decode cleanly to FP32 on load.
+- Planned next explorations: verifying `Q4_K`/`Q6_K` on real large GGUF checkpoints, additional GGUF architectures, and optional GPU backends.
 
 ---
 
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>454.5 KiB</strong> · <strong>25/25 tests passing</strong>
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>811.5 KiB</strong> · <strong>36/36 tests passing</strong>
 </p>

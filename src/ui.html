@@ -3,25 +3,25 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Nyrak — Local Model Runner</title>
+<title>Nyrak — Offline Model Runner</title>
 <style>
   :root {
-    --bg: #f6f5f2;
-    --paper: #ffffff;
-    --subtle: #efede8;
-    --line: #e2dfd7;
-    --line-strong: #c9c4b8;
-    --ink: #1e1d1a;
-    --muted: #5f5c55;
-    --faint: #848078;
-    --accent: #b34720;
-    --accent-hover: #973a18;
-    --ok: #1f6b43;
-    --ok-bg: #ebf5ef;
-    --warn: #8a5a00;
-    --warn-bg: #faf2df;
-    --err: #a12a2a;
-    --err-bg: #fbecec;
+    --bg: #1c1b18;
+    --surface: #24221e;
+    --surface-2: #2d2b26;
+    --border: #3a3730;
+    --border-strong: #4e4a41;
+    --ink: #ede8df;
+    --muted: #b0a89a;
+    --faint: #8c8477;
+    --accent: #c9623b;
+    --accent-hover: #b3532f;
+    --ok: #78b38b;
+    --ok-bg: #223027;
+    --warn: #d4a359;
+    --warn-bg: #322a1e;
+    --err: #d97a72;
+    --err-bg: #332221;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
@@ -33,9 +33,10 @@
     background: var(--bg);
     color: var(--ink);
     font-family: var(--sans);
-    font-size: 14px;
-    line-height: 1.5;
+    font-size: 15.5px;
+    line-height: 1.6;
     min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
   }
 
   button, select, input, textarea {
@@ -43,111 +44,238 @@
     color: inherit;
   }
 
+  /* ── Intro / Welcome Curtain ── */
+  .intro-screen {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 24px;
+    cursor: pointer;
+    transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.55s ease;
+    will-change: transform, opacity;
+  }
+  .intro-screen.dismissed {
+    transform: translateY(-102%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .intro-screen { transition: opacity 0.2s ease; }
+    .intro-screen.dismissed { transform: none; }
+  }
+  .intro-inner {
+    max-width: 620px;
+    width: 100%;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+  }
+  .intro-rule {
+    width: 44px;
+    height: 3px;
+    border-radius: 99px;
+    background: var(--accent);
+    margin-bottom: 4px;
+  }
+  .intro-title {
+    margin: 0;
+    font-size: clamp(46px, 8vw, 68px);
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+    color: var(--ink);
+  }
+  .intro-desc {
+    margin: 0;
+    font-size: clamp(17px, 2.4vw, 20px);
+    color: var(--muted);
+    max-width: 480px;
+    line-height: 1.55;
+  }
+  .intro-facts {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px 22px;
+    margin: 8px 0 6px;
+    font-size: 14px;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .intro-facts strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .intro-btn {
+    margin-top: 8px;
+    padding: 13px 32px;
+    border-radius: 8px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #fffdf9;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, transform 0.15s;
+  }
+  .intro-btn:hover {
+    background: var(--accent-hover);
+    transform: translateY(-1px);
+  }
+  .intro-hint {
+    margin-top: 6px;
+    font-size: 13px;
+    color: var(--faint);
+  }
+
+  /* ── App Shell ── */
+  .app-shell {
+    opacity: 0;
+    transform: translateY(18px);
+    transition: opacity 0.45s ease 0.15s, transform 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.1s;
+  }
+  .app-shell.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
   /* Header */
   .topbar {
-    background: var(--paper);
-    border-bottom: 1px solid var(--line);
-    padding: 12px 24px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 28px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 14px;
   }
   .brand {
     display: flex;
     align-items: baseline;
-    gap: 10px;
+    gap: 12px;
+    flex-wrap: wrap;
   }
-  .brand-title {
-    font-size: 18px;
+  .brand-home {
+    background: transparent;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    font-size: 21px;
     font-weight: 700;
     letter-spacing: -0.02em;
     color: var(--ink);
   }
+  .brand-home:hover { color: var(--accent); }
   .brand-sub {
-    font-size: 13px;
+    font-size: 14px;
     color: var(--muted);
   }
   .simd-note {
     font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--faint);
-    padding: 2px 8px;
-    background: var(--subtle);
+    font-size: 12px;
+    color: var(--muted);
+    padding: 3px 9px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
     border-radius: 5px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .top-controls {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
   }
   .profile-label {
-    font-size: 12.5px;
+    font-size: 13.5px;
     color: var(--muted);
   }
 
   select, input[type="number"], textarea {
-    background: var(--paper);
-    border: 1px solid var(--line-strong);
-    border-radius: 6px;
-    padding: 6px 9px;
-    font-size: 13px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 8px 11px;
+    font-size: 14.5px;
+    color: var(--ink);
     outline: none;
+  }
+  select option {
+    background: var(--surface);
+    color: var(--ink);
   }
   select:focus, input:focus, textarea:focus {
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(179, 71, 32, 0.12);
+    box-shadow: 0 0 0 2px rgba(201, 98, 59, 0.22);
   }
 
-  /* Main layout */
+  /* Layout */
   .layout {
-    max-width: 1240px;
+    max-width: 1320px;
     margin: 0 auto;
-    padding: 22px 24px 40px;
+    padding: 26px 28px 40px;
     display: grid;
-    grid-template-columns: 300px minmax(0, 1fr);
-    gap: 20px;
+    grid-template-columns: 340px minmax(0, 1fr);
+    gap: 24px;
     align-items: start;
   }
-  @media (max-width: 880px) {
+  @media (max-width: 960px) {
     .layout {
-      grid-template-columns: 1fr;
-      padding: 16px;
+      grid-template-columns: minmax(0, 1fr);
+      padding: 18px 16px 32px;
     }
     .topbar { padding: 12px 16px; }
   }
+  @media (max-width: 560px) {
+    .layout { padding: 14px 12px 28px; gap: 16px; }
+    .card { padding: 16px 16px; }
+    .output-box { padding: 14px 15px; font-size: 16px; }
+    .control-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+    .doc-table { font-size: 13.5px; }
+    .doc-table td { padding: 8px 4px; }
+    .kv-row { flex-wrap: wrap; gap: 4px 10px; }
+    .kv-v { text-align: left; }
+  }
 
-  .stack { display: flex; flex-direction: column; gap: 16px; }
+  .stack { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
   .card {
-    background: var(--paper);
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    padding: 16px 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 20px 22px;
+    min-width: 0;
   }
   .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 10px;
+    gap: 10px;
+    margin-bottom: 12px;
   }
   .card-title {
     margin: 0;
-    font-size: 13px;
+    font-size: 15px;
     font-weight: 600;
     color: var(--ink);
   }
 
-  /* Status labels */
+  /* Tags */
   .tag {
     display: inline-block;
-    font-size: 11px;
+    font-size: 12.5px;
     font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 5px;
-    background: var(--subtle);
+    padding: 3px 10px;
+    border-radius: 6px;
+    background: var(--surface-2);
     color: var(--muted);
     white-space: nowrap;
   }
@@ -155,70 +283,75 @@
   .tag.warn { background: var(--warn-bg); color: var(--warn); }
   .tag.err { background: var(--err-bg); color: var(--err); }
 
-  /* Adaptation card */
+  /* System fit card */
   .tier-row {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 6px;
+    gap: 10px;
+    margin-bottom: 8px;
   }
   .ram-main {
-    font-size: 15px;
+    font-size: 16.5px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
   .thread-note {
-    font-size: 12px;
+    font-size: 13px;
     color: var(--faint);
+    white-space: nowrap;
   }
   .bar-track {
     width: 100%;
-    height: 6px;
-    background: var(--subtle);
+    height: 7px;
+    background: var(--surface-2);
     border-radius: 999px;
     overflow: hidden;
-    margin: 6px 0 12px;
+    margin: 6px 0 14px;
   }
   .bar-fill {
     height: 100%;
     background: var(--accent);
     border-radius: 999px;
-    transition: width 0.2s ease;
+    transition: width 0.25s ease;
   }
   .kv-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    font-size: 12.5px;
+    gap: 8px;
+    font-size: 13.5px;
   }
   .kv-row {
     display: flex;
     justify-content: space-between;
+    align-items: baseline;
     gap: 10px;
-    padding-bottom: 5px;
-    border-bottom: 1px solid var(--subtle);
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border);
   }
   .kv-row:last-child { border-bottom: none; padding-bottom: 0; }
-  .kv-k { color: var(--muted); }
+  .kv-k { color: var(--muted); white-space: nowrap; }
   .kv-v {
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 500;
+    color: var(--ink);
     text-align: right;
   }
   .rationale {
-    font-size: 12.5px;
+    font-size: 13.5px;
     color: var(--muted);
-    margin: 10px 0 0;
+    margin: 12px 0 0;
+    line-height: 1.5;
   }
   .sim-note {
-    margin-top: 10px;
-    padding: 8px 10px;
+    margin-top: 12px;
+    padding: 9px 12px;
     background: var(--warn-bg);
     color: var(--warn);
-    border-radius: 6px;
-    font-size: 12px;
+    border: 1px solid rgba(212, 163, 89, 0.25);
+    border-radius: 7px;
+    font-size: 13px;
   }
 
   /* Model picker */
@@ -226,19 +359,19 @@
     width: 100%;
     text-align: left;
     cursor: pointer;
-    background: var(--paper);
-    border: 1px solid var(--line);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 10px 11px;
+    padding: 12px 13px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    transition: border-color 0.12s, background 0.12s;
+    gap: 5px;
+    transition: border-color 0.14s, background 0.14s;
   }
-  .model-item:hover { background: var(--subtle); }
+  .model-item:hover { border-color: var(--border-strong); }
   .model-item.active {
     border-color: var(--accent);
-    background: #fcf6f3;
+    background: #2c241f;
   }
   .model-top {
     display: flex;
@@ -248,7 +381,7 @@
   }
   .model-name {
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--ink);
     overflow: hidden;
@@ -256,52 +389,59 @@
     white-space: nowrap;
   }
   .model-meta {
-    font-size: 11.5px;
+    font-size: 13px;
     color: var(--faint);
   }
 
   /* Buttons */
   .btn {
     cursor: pointer;
-    border-radius: 6px;
-    padding: 7px 14px;
-    border: 1px solid var(--line-strong);
-    background: var(--paper);
+    border-radius: 7px;
+    padding: 9px 16px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
     color: var(--ink);
-    font-size: 13px;
+    font-size: 14.5px;
     font-weight: 500;
-    transition: background 0.12s, border-color 0.12s;
+    transition: background 0.14s, border-color 0.14s;
+    white-space: nowrap;
   }
-  .btn:hover:not(:disabled) { background: var(--subtle); }
+  .btn:hover:not(:disabled) {
+    background: #36332d;
+    border-color: #625d52;
+  }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn.primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #ffffff;
+    color: #fffdf9;
+    font-weight: 600;
+    padding: 9px 22px;
   }
   .btn.primary:hover:not(:disabled) {
     background: var(--accent-hover);
     border-color: var(--accent-hover);
   }
-  .btn.sm { padding: 4px 10px; font-size: 12px; }
+  .btn.sm { padding: 5px 12px; font-size: 13px; }
 
   /* Tabs */
   .tabs {
     display: flex;
-    gap: 20px;
-    border-bottom: 1px solid var(--line);
-    margin-bottom: 16px;
+    flex-wrap: wrap;
+    gap: 6px 24px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 18px;
   }
   .tab {
     cursor: pointer;
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    padding: 4px 0 10px;
-    margin-bottom: -1px;
-    font-size: 13.5px;
+    padding: 4px 0 11px;
+    font-size: 15.5px;
     font-weight: 500;
     color: var(--muted);
+    white-space: nowrap;
   }
   .tab:hover { color: var(--ink); }
   .tab.active {
@@ -315,109 +455,109 @@
   .meta-line {
     display: flex;
     flex-wrap: wrap;
-    gap: 14px;
-    font-size: 12.5px;
+    gap: 10px 20px;
+    font-size: 14px;
     color: var(--muted);
-    margin-bottom: 12px;
+    margin-bottom: 14px;
     font-variant-numeric: tabular-nums;
   }
   .meta-line strong { color: var(--ink); font-weight: 600; }
 
   .output-box {
-    min-height: 240px;
-    max-height: 440px;
+    min-height: 270px;
+    max-height: 460px;
     overflow-y: auto;
     background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 16px 18px;
-    font-size: 15px;
-    line-height: 1.65;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 20px 22px;
+    font-size: 17px;
+    line-height: 1.7;
     white-space: pre-wrap;
     word-break: break-word;
   }
   .output-prompt {
-    color: var(--accent);
+    color: #e0916d;
     font-weight: 500;
   }
   .output-gen { color: var(--ink); }
-  .placeholder { color: var(--faint); font-size: 13.5px; }
+  .placeholder { color: var(--faint); font-size: 15px; }
 
   /* Composer */
   .composer {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    margin-top: 14px;
+    gap: 14px;
+    margin-top: 16px;
   }
   textarea {
     width: 100%;
-    min-height: 78px;
+    min-height: 88px;
     resize: vertical;
-    line-height: 1.5;
+    font-size: 16px;
+    line-height: 1.55;
+    padding: 12px 14px;
   }
   .controls-row {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
     justify-content: space-between;
-    gap: 10px;
+    gap: 12px;
   }
   .control-fields {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
-    gap: 8px;
+    gap: 10px;
   }
   .control-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     margin-left: auto;
   }
   .field {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
   }
   .field label {
-    font-size: 11.5px;
+    font-size: 13px;
     color: var(--muted);
     white-space: nowrap;
   }
   .field input[type="number"] {
-    width: 72px;
+    width: 78px;
     font-family: var(--mono);
+    font-size: 14px;
+    padding: 8px 10px;
+  }
+  .shortcut-hint {
     font-size: 12.5px;
+    color: var(--faint);
+    margin-top: -4px;
   }
-  .kv-v {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    font-weight: 500;
-    text-align: right;
-    white-space: nowrap;
-  }
-  .spacer { flex: 1; }
 
   /* Autotune */
   .tune-row {
     display: grid;
-    grid-template-columns: 36px 1fr 74px;
+    grid-template-columns: 38px 1fr 82px;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     font-family: var(--mono);
-    font-size: 11.5px;
-    margin-top: 6px;
+    font-size: 12.5px;
+    margin-top: 8px;
   }
   .tune-track {
-    height: 6px;
-    background: var(--subtle);
+    height: 7px;
+    background: var(--surface-2);
     border-radius: 999px;
     overflow: hidden;
   }
   .tune-fill {
     height: 100%;
-    background: var(--line-strong);
+    background: var(--border-strong);
     border-radius: 999px;
   }
   .tune-best .tune-fill { background: var(--ok); }
@@ -428,222 +568,252 @@
     width: 100%;
     border-collapse: collapse;
     margin: 12px 0;
-    font-size: 13px;
+    font-size: 14.5px;
   }
   .doc-table td {
-    padding: 8px 6px;
-    border-bottom: 1px solid var(--subtle);
+    padding: 10px 6px;
+    border-bottom: 1px solid var(--border);
   }
   .doc-table td:first-child { color: var(--muted); }
   .doc-table td:last-child {
     font-family: var(--mono);
     text-align: right;
     font-weight: 500;
+    color: var(--ink);
+    word-break: break-word;
   }
   .rec-list {
-    margin: 10px 0 0;
-    padding-left: 18px;
+    margin: 12px 0 0;
+    padding-left: 20px;
     color: var(--muted);
-    font-size: 13px;
+    font-size: 14.5px;
   }
   .json-toggle {
-    margin-top: 14px;
-    font-size: 12.5px;
+    margin-top: 16px;
+    font-size: 14px;
     color: var(--muted);
   }
   .json-toggle summary { cursor: pointer; }
   pre.json-pre {
     background: var(--bg);
-    border: 1px solid var(--line);
+    border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 12px;
+    padding: 14px;
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 12.5px;
     color: var(--ink);
     overflow-x: auto;
-    max-height: 220px;
-    margin: 8px 0 0;
+    max-width: 100%;
+    max-height: 240px;
+    margin: 10px 0 0;
   }
 
   .footer-note {
     text-align: center;
-    font-size: 12px;
+    font-size: 13px;
     color: var(--faint);
-    padding: 0 16px 24px;
+    padding: 0 20px 28px;
   }
 </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-title">Nyrak</span>
-      <span class="brand-sub">Offline model runner</span>
-      <span class="simd-note" id="simdBadge">checking CPU…</span>
+  <!-- Welcome Curtain — slides smoothly upward on tap/click -->
+  <section class="intro-screen" id="introScreen" role="button" tabindex="0" aria-label="Open Nyrak workspace">
+    <div class="intro-inner">
+      <div class="intro-rule"></div>
+      <h1 class="intro-title">Nyrak</h1>
+      <p class="intro-desc">
+        Run open AI models offline on your own computer. Adapts automatically to whatever hardware you have.
+      </p>
+      <div class="intro-facts">
+        <span><strong id="introTier">Detecting…</strong></span>
+        <span>·</span>
+        <span><strong id="introRam">—</strong></span>
+        <span>·</span>
+        <span><strong id="introThreads">—</strong></span>
+        <span>·</span>
+        <span>Zero external libraries</span>
+      </div>
+      <button class="intro-btn" id="enterBtn" type="button">Open workspace</button>
+      <div class="intro-hint">Tap anywhere or press Enter to continue</div>
     </div>
-    <div class="top-controls">
-      <label class="profile-label" for="profileSelect">Hardware profile</label>
-      <select id="profileSelect">
-        <option value="live">This computer</option>
-        <option value="edge4">Edge · 4 GB · 2T (simulated)</option>
-        <option value="laptop8">Laptop · 8 GB · 4T (simulated)</option>
-        <option value="desktop32">Desktop · 32 GB · 12T (simulated)</option>
-        <option value="workstation128">Workstation · 128 GB · 32T (simulated)</option>
-      </select>
-    </div>
-  </header>
+  </section>
 
-  <main class="layout">
-    <aside class="stack">
+  <!-- Main Workspace -->
+  <div class="app-shell" id="appShell">
+    <header class="topbar">
+      <div class="brand">
+        <button class="brand-home" id="homeBtn" type="button" title="Back to welcome screen">Nyrak</button>
+        <span class="brand-sub">Offline model runner</span>
+        <span class="simd-note" id="simdBadge">checking CPU…</span>
+      </div>
+      <div class="top-controls">
+        <label class="profile-label" for="profileSelect">Hardware profile</label>
+        <select id="profileSelect">
+          <option value="live">This computer</option>
+          <option value="edge4">Edge · 4 GB · 2T (simulated)</option>
+          <option value="laptop8">Laptop · 8 GB · 4T (simulated)</option>
+          <option value="desktop32">Desktop · 32 GB · 12T (simulated)</option>
+          <option value="workstation128">Workstation · 128 GB · 32T (simulated)</option>
+        </select>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="stack">
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">System fit</h2>
+            <span class="tag" id="tierBadge">—</span>
+          </div>
+          <div class="tier-row">
+            <span class="ram-main" id="ramSummary">—</span>
+            <span class="thread-note" id="threadSummary">—</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" id="ramBar" style="width: 0%"></div></div>
+          <div class="kv-list">
+            <div class="kv-row"><span class="kv-k">Suggested threads</span><span class="kv-v" id="recThreads">—</span></div>
+            <div class="kv-row"><span class="kv-k">Suggested context</span><span class="kv-v" id="recCtx">—</span></div>
+            <div class="kv-row"><span class="kv-k">Suggested format</span><span class="kv-v" id="recQuant">—</span></div>
+            <div class="kv-row"><span class="kv-k">Model range</span><span class="kv-v" id="recMax">—</span></div>
+          </div>
+          <p class="rationale" id="rationale">Reading system hardware…</p>
+          <div class="sim-note hidden" id="simBanner">
+            Simulated view only. Generation still runs on this computer's real CPU and memory.
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">Models folder</h2>
+            <button class="btn sm" id="refreshBtn" type="button">Refresh</button>
+          </div>
+          <div class="stack" id="modelList" style="gap: 10px">
+            <div class="placeholder">Looking for .gguf files…</div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">Speed check</h2>
+            <button class="btn sm" id="autotuneBtn" type="button">Run check</button>
+          </div>
+          <div id="autotuneOut" class="placeholder" style="font-size: 13.5px">
+            Tests how many CPU threads run fastest on this computer.
+          </div>
+        </section>
+      </aside>
+
       <section class="card">
-        <div class="card-head">
-          <h2 class="card-title">System fit</h2>
-          <span class="tag" id="tierBadge">—</span>
-        </div>
-        <div class="tier-row">
-          <span class="ram-main" id="ramSummary">—</span>
-          <span class="thread-note" id="threadSummary">—</span>
-        </div>
-        <div class="bar-track"><div class="bar-fill" id="ramBar" style="width: 0%"></div></div>
-        <div class="kv-list">
-          <div class="kv-row"><span class="kv-k">Suggested threads</span><span class="kv-v" id="recThreads">—</span></div>
-          <div class="kv-row"><span class="kv-k">Suggested context</span><span class="kv-v" id="recCtx">—</span></div>
-          <div class="kv-row"><span class="kv-k">Suggested format</span><span class="kv-v" id="recQuant">—</span></div>
-          <div class="kv-row"><span class="kv-k">Model size range</span><span class="kv-v" id="recMax">—</span></div>
-        </div>
-        <p class="rationale" id="rationale">Reading system hardware…</p>
-        <div class="sim-note hidden" id="simBanner">
-          Simulated view only. Generation still runs on this computer's real CPU and memory.
-        </div>
-      </section>
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="generate" type="button">Run</button>
+          <button class="tab" data-tab="speculate" type="button">Two-model test</button>
+          <button class="tab" data-tab="doctor" type="button">Memory report</button>
+        </nav>
 
-      <section class="card">
-        <div class="card-head">
-          <h2 class="card-title">Models folder</h2>
-          <button class="btn sm" id="refreshBtn" type="button">Refresh</button>
-        </div>
-        <div class="stack" id="modelList" style="gap: 8px">
-          <div class="placeholder">Looking for .gguf files…</div>
-        </div>
-      </section>
+        <!-- Run Tab -->
+        <div id="tab-generate">
+          <div class="meta-line">
+            <span>Model: <strong id="statModel">none</strong></span>
+            <span>Speed: <strong id="statTps">—</strong></span>
+            <span>Memory: <strong id="statWeights">—</strong></span>
+            <span>Output: <strong id="statTokens">—</strong></span>
+          </div>
 
-      <section class="card">
-        <div class="card-head">
-          <h2 class="card-title">Speed check</h2>
-          <button class="btn sm" id="autotuneBtn" type="button">Run check</button>
-        </div>
-        <div id="autotuneOut" class="placeholder" style="font-size: 12.5px">
-          Tests how many CPU threads run fastest on this computer.
-        </div>
-      </section>
-    </aside>
+          <div class="output-box" id="outputBox">
+            <span class="placeholder">Pick a model on the left, write a prompt below, and click Run. Everything stays on your computer.</span>
+          </div>
 
-    <section class="card">
-      <nav class="tabs" role="tablist">
-        <button class="tab active" data-tab="generate" type="button">Run</button>
-        <button class="tab" data-tab="speculate" type="button">Two-model test</button>
-        <button class="tab" data-tab="doctor" type="button">Memory report</button>
-      </nav>
-
-      <!-- Run Tab -->
-      <div id="tab-generate">
-        <div class="meta-line">
-          <span>Model: <strong id="statModel">none</strong></span>
-          <span>Speed: <strong id="statTps">—</strong></span>
-          <span>Memory: <strong id="statWeights">—</strong></span>
-          <span>Output: <strong id="statTokens">—</strong></span>
-        </div>
-
-        <div class="output-box" id="outputBox">
-          <span class="placeholder">Pick a model on the left, write a prompt below, and click Run. Everything stays on your computer.</span>
-        </div>
-
-        <div class="composer">
-          <textarea id="prompt" placeholder="Write a starting prompt…">Once upon a time</textarea>
-          <div class="controls-row">
-            <div class="control-fields">
-              <div class="field">
-                <label for="maxTokens">Max tokens</label>
-                <input id="maxTokens" type="number" min="1" max="512" value="64" />
+          <div class="composer">
+            <textarea id="prompt" placeholder="Write a starting prompt…">Once upon a time</textarea>
+            <div class="controls-row">
+              <div class="control-fields">
+                <div class="field">
+                  <label for="maxTokens">Max tokens</label>
+                  <input id="maxTokens" type="number" min="1" max="512" value="64" />
+                </div>
+                <div class="field">
+                  <label for="temperature">Temp</label>
+                  <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
+                </div>
+                <div class="field">
+                  <label for="threads">Threads</label>
+                  <input id="threads" type="number" min="1" max="32" value="1" />
+                </div>
+                <div class="field">
+                  <label for="seed">Seed</label>
+                  <input id="seed" type="number" min="1" value="42" />
+                </div>
               </div>
-              <div class="field">
-                <label for="temperature">Temp</label>
-                <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
-              </div>
-              <div class="field">
-                <label for="threads">Threads</label>
-                <input id="threads" type="number" min="1" max="32" value="1" />
-              </div>
-              <div class="field">
-                <label for="seed">Seed</label>
-                <input id="seed" type="number" min="1" value="42" />
+              <div class="control-actions">
+                <button class="btn" id="clearBtn" type="button">Clear</button>
+                <button class="btn hidden" id="stopBtn" type="button">Stop</button>
+                <button class="btn primary" id="genBtn" type="button">Run</button>
               </div>
             </div>
-            <div class="control-actions">
-              <button class="btn" id="clearBtn" type="button">Clear</button>
-              <button class="btn hidden" id="stopBtn" type="button">Stop</button>
-              <button class="btn primary" id="genBtn" type="button">Run</button>
+            <div class="shortcut-hint">Tip: press Ctrl + Enter inside the prompt box to run.</div>
+          </div>
+        </div>
+
+        <!-- Speculative Tab -->
+        <div id="tab-speculate" class="hidden">
+          <div class="controls-row" style="margin-bottom: 14px">
+            <div class="field" style="flex: 1; min-width: 190px">
+              <label for="draftSelect">Small draft model</label>
+              <select id="draftSelect"></select>
+            </div>
+            <div class="field" style="flex: 1; min-width: 190px">
+              <label for="targetSelect">Main target model</label>
+              <select id="targetSelect"></select>
+            </div>
+            <div class="field">
+              <label for="specGamma">Lookahead</label>
+              <input id="specGamma" type="number" min="1" max="12" value="4" />
+            </div>
+            <div class="field">
+              <label for="specMax">Max tokens</label>
+              <input id="specMax" type="number" min="1" max="256" value="60" />
+            </div>
+          </div>
+          <div class="meta-line">
+            <span>Matches: <strong id="specAccept">—</strong></span>
+            <span>Speed: <strong id="specTps">—</strong></span>
+            <span>Main passes: <strong id="specCalls">—</strong></span>
+          </div>
+          <div class="output-box" id="specOutput">
+            <span class="placeholder">Pick a small draft model and a main model sharing the same tokenizer. The output matches running the main model alone.</span>
+          </div>
+          <div class="composer">
+            <textarea id="specPrompt">Once upon a time</textarea>
+            <div class="controls-row">
+              <div class="control-actions">
+                <button class="btn primary" id="specBtn" type="button">Run comparison</button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
 
-      <!-- Speculative Tab -->
-      <div id="tab-speculate" class="hidden">
-        <div class="controls-row" style="margin-bottom: 12px">
-          <div class="field" style="flex: 1; min-width: 180px">
-            <label for="draftSelect">Small draft model</label>
-            <select id="draftSelect"></select>
+        <!-- Doctor Tab -->
+        <div id="tab-doctor" class="hidden">
+          <div class="card-head" style="margin-bottom: 6px">
+            <span id="docTitle" style="font-family: var(--mono); font-size: 15px; font-weight: 600">Select a model</span>
+            <span class="tag" id="docVerdict">—</span>
           </div>
-          <div class="field" style="flex: 1; min-width: 180px">
-            <label for="targetSelect">Main target model</label>
-            <select id="targetSelect"></select>
-          </div>
-          <div class="field">
-            <label for="specGamma">Lookahead</label>
-            <input id="specGamma" type="number" min="1" max="12" value="4" />
-          </div>
-          <div class="field">
-            <label for="specMax">Max tokens</label>
-            <input id="specMax" type="number" min="1" max="256" value="60" />
-          </div>
+          <table class="doc-table" id="docMetrics"></table>
+          <ul class="rec-list" id="docRecs"></ul>
+          <details class="json-toggle">
+            <summary>Show raw JSON</summary>
+            <div style="margin-top: 10px"><button class="btn sm" id="copyJsonBtn" type="button">Copy JSON</button></div>
+            <pre class="json-pre" id="docJson">{}</pre>
+          </details>
         </div>
-        <div class="meta-line">
-          <span>Matches: <strong id="specAccept">—</strong></span>
-          <span>Speed: <strong id="specTps">—</strong></span>
-          <span>Main passes: <strong id="specCalls">—</strong></span>
-        </div>
-        <div class="output-box" id="specOutput">
-          <span class="placeholder">Pick a small draft model and a main model that share the same tokenizer. The output matches running the main model alone.</span>
-        </div>
-        <div class="composer">
-          <textarea id="specPrompt">Once upon a time</textarea>
-          <div class="controls-row">
-            <div class="spacer"></div>
-            <button class="btn primary" id="specBtn" type="button">Run comparison</button>
-          </div>
-        </div>
-      </div>
+      </section>
+    </main>
 
-      <!-- Doctor Tab -->
-      <div id="tab-doctor" class="hidden">
-        <div class="card-head" style="margin-bottom: 4px">
-          <span id="docTitle" style="font-family: var(--mono); font-size: 13.5px; font-weight: 600">Select a model</span>
-          <span class="tag" id="docVerdict">—</span>
-        </div>
-        <table class="doc-table" id="docMetrics"></table>
-        <ul class="rec-list" id="docRecs"></ul>
-        <details class="json-toggle">
-          <summary>Show raw JSON</summary>
-          <div style="margin-top:8px"><button class="btn sm" id="copyJsonBtn" type="button">Copy JSON</button></div>
-          <pre class="json-pre" id="docJson">{}</pre>
-        </details>
-      </div>
-    </section>
-  </main>
-
-  <footer class="footer-note">
-    Runs locally on 127.0.0.1 · Pure Rust, zero external libraries, works offline.
-  </footer>
+    <footer class="footer-note">
+      Runs locally on 127.0.0.1 · Pure Rust, zero external libraries, works offline.
+    </footer>
+  </div>
 
 <script>
 (() => {
@@ -655,6 +825,29 @@
   };
 
   const $ = (id) => document.getElementById(id);
+
+  // Welcome curtain slide-up reveal
+  const openWorkspace = () => {
+    $('introScreen').classList.add('dismissed');
+    $('appShell').classList.add('visible');
+  };
+  const showIntro = () => {
+    $('introScreen').classList.remove('dismissed');
+    $('appShell').classList.remove('visible');
+  };
+  $('introScreen').addEventListener('click', openWorkspace);
+  $('enterBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    openWorkspace();
+  });
+  $('introScreen').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openWorkspace();
+    }
+  });
+  $('homeBtn').addEventListener('click', showIntro);
+
   const fmtBytes = (b) => {
     if (b == null) return '—';
     const mib = b / (1024 * 1024);
@@ -699,6 +892,13 @@
     $('threadSummary').textContent = `${hw.logical_threads} threads`;
     $('simBanner').classList.toggle('hidden', !hw.simulated);
 
+    if (state.profile === 'live') {
+      $('introTier').textContent = friendlyTier(hw.tier) + ' system';
+      $('introRam').textContent = hw.total_ram_bytes ? fmtBytes(hw.total_ram_bytes) + ' RAM' : 'RAM detected';
+      $('introThreads').textContent = `${hw.logical_threads} CPU threads`;
+      $('threads').value = String(hw.recommended_threads);
+    }
+
     if (hw.total_ram_bytes && hw.avail_ram_bytes != null) {
       const used = hw.total_ram_bytes - hw.avail_ram_bytes;
       const pct = Math.min(100, Math.max(0, (used / hw.total_ram_bytes) * 100));
@@ -707,9 +907,6 @@
     } else {
       $('ramSummary').textContent = 'Memory unknown';
       $('ramBar').style.width = '0%';
-    }
-    if (state.profile === 'live') {
-      $('threads').value = String(hw.recommended_threads);
     }
   }
 
@@ -721,7 +918,7 @@
     list.innerHTML = '';
 
     if (!state.models.length) {
-      list.innerHTML = '<div class="placeholder" style="font-size:12.5px">No .gguf files in ./models yet. Drop a model there and hit Refresh.</div>';
+      list.innerHTML = '<div class="placeholder" style="font-size:13.5px">No .gguf files in ./models yet. Drop a model there and hit Refresh.</div>';
       $('draftSelect').innerHTML = '';
       $('targetSelect').innerHTML = '';
       return;
@@ -956,7 +1153,7 @@
             <div class="tune-track"><div class="tune-fill" style="width:${pct.toFixed(1)}%"></div></div>
             <span style="text-align:right">${r.gflops.toFixed(1)} GF/s</span>
           </div>`;
-      }).join('') + `<div style="margin-top:8px; color:var(--muted); font-size:12px">Fastest on this computer: <strong>${data.recommended_threads} threads</strong></div>`;
+      }).join('') + `<div style="margin-top:10px; color:var(--muted); font-size:13px">Fastest on this computer: <strong>${data.recommended_threads} threads</strong></div>`;
       $('threads').value = String(data.recommended_threads);
     } catch (err) {
       $('autotuneOut').textContent = 'Error: ' + err.message;
