@@ -133,6 +133,20 @@ impl<B: Backend> GptModel<B> {
                 got: format!("{} layers", weights.layers.len()),
             });
         }
+        let min_pos = config
+            .context_len
+            .checked_mul(config.hidden_dim)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GptModel::from_weights",
+                message: "position embedding dimensions overflow".to_string(),
+            })?;
+        if weights.pos_emb.len() < min_pos {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GptModel::from_weights",
+                expected: format!("pos_emb len >= {min_pos}"),
+                got: format!("pos_emb len {}", weights.pos_emb.len()),
+            });
+        }
         let state = GptState::new(&config);
         Ok(Self {
             config,

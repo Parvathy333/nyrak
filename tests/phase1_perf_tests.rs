@@ -163,3 +163,48 @@ fn doctor_reports_unsupported_arch_and_reads_own_context() {
     assert_eq!(report.context_len, 262_144);
     assert!(report.to_json().contains("\"verdict\":\"UNSUPPORTED_ARCH\""));
 }
+
+#[test]
+fn deep_scan_regression_guards() {
+    // 1. Sampler must reject NaN logits instead of returning arbitrary token.
+    let mut sampler = nyrak::Sampler::new(nyrak::SamplerConfig::default());
+    assert!(sampler.sample(&[0.1, f32::NAN, 0.5]).is_err());
+
+    // 2. Tiny positive temperature must safely fall back to greedy instead of inf-inf=NaN.
+    let mut tiny_t = nyrak::Sampler::new(nyrak::SamplerConfig {
+        temperature: 1e-12,
+        ..Default::default()
+    });
+    assert_eq!(tiny_t.sample(&[0.1, 3.0, 1.2]).unwrap(), 1);
+
+    // 3. load_header must not panic if tensor_bytes() is called on a header-only GgufFile.
+    let header = GgufFile::load_header("models/stories15M-q8_0.gguf");
+    if let Ok(h) = header {
+        assert!(h.tensor_bytes("token_embd.weight").is_err());
+    }
+
+    // 4. SpinPool survives worker panic without deadlocking and stays usable afterward.
+    let pool = SpinPool::new(2);
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.parallel_for(4, |i| {
+            if i == 1 {
+                panic!("worker test panic");
+            }
+        });
+    }));
+    assert!(panic_res.is_err());
+
+    let ok = AtomicUsize::new(0);
+    pool.parallel_for(4, |_| {
+        ok.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(ok.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn dot_f32_fast_rejects_mismatched_lengths() {
+    let res = std::panic::catch_unwind(|| {
+        let _ = nyrak::backend::simd::dot_f32_fast(&[1.0, 2.0], &[1.0]);
+    });
+    assert!(res.is_err());
+}

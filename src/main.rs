@@ -344,7 +344,7 @@ fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokeniz
 
 fn run_speculate(args: &[String]) {
     if args.len() < 2 {
-        eprintln!("usage: nyrak speculate <draft.gguf> <target.gguf> -p \"prompt\" [-n 64] [--gamma 4] [--json]");
+        eprintln!("usage: nyrak speculate <draft.gguf> <target.gguf> -p \"prompt\" [-n 64] [--gamma 4] [--threads N] [--json]");
         std::process::exit(1);
     }
     let draft_path = &args[0];
@@ -352,6 +352,7 @@ fn run_speculate(args: &[String]) {
     let mut prompt = String::new();
     let mut max_tokens = 64usize;
     let mut gamma = 4usize;
+    let mut threads = 1usize;
     let mut as_json = false;
 
     let mut i = 2usize;
@@ -369,7 +370,10 @@ fn run_speculate(args: &[String]) {
                     eprintln!("missing value for {}", args[i]);
                     std::process::exit(1);
                 });
-                max_tokens = v.parse().unwrap_or(64);
+                max_tokens = v.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --max-tokens: {v}");
+                    std::process::exit(1);
+                });
                 i += 2;
             }
             "--gamma" => {
@@ -377,7 +381,21 @@ fn run_speculate(args: &[String]) {
                     eprintln!("missing value for --gamma");
                     std::process::exit(1);
                 });
-                gamma = v.parse().unwrap_or(4);
+                gamma = v.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --gamma: {v}");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            "--threads" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --threads");
+                    std::process::exit(1);
+                });
+                threads = v.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("invalid --threads: {v}");
+                    std::process::exit(1);
+                }).max(1);
                 i += 2;
             }
             "--json" => {
@@ -407,12 +425,12 @@ fn run_speculate(args: &[String]) {
         eprintln!("failed to load target tokenizer: {e}");
         std::process::exit(1);
     });
-    let mut draft = load_model_auto(&draft_gguf, CpuBackend::single_threaded(), None)
+    let mut draft = load_model_auto(&draft_gguf, CpuBackend::new(threads), None)
         .unwrap_or_else(|e| {
             eprintln!("failed to load draft model: {e}");
             std::process::exit(1);
         });
-    let mut target = load_model_auto(&target_gguf, CpuBackend::single_threaded(), None)
+    let mut target = load_model_auto(&target_gguf, CpuBackend::new(threads), None)
         .unwrap_or_else(|e| {
             eprintln!("failed to load target model: {e}");
             std::process::exit(1);

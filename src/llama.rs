@@ -185,6 +185,17 @@ pub(crate) fn load_matrix_from_gguf(gguf: &GgufFile, name: &str, rows: usize, co
         context: "load_matrix_from_gguf",
         message: format!("missing tensor '{name}'"),
     })?;
+    let expected_numel = rows.checked_mul(cols).ok_or_else(|| NyrakError::InvalidData {
+        context: "load_matrix_from_gguf",
+        message: format!("shape overflow for '{name}' [{rows}, {cols}]"),
+    })?;
+    if info.numel()? != expected_numel {
+        return Err(NyrakError::ShapeMismatch {
+            context: "load_matrix_from_gguf",
+            expected: format!("{expected_numel} elements for '{name}' [{rows}, {cols}]"),
+            got: format!("{} elements (dims {:?})", info.numel()?, info.dims),
+        });
+    }
     if info.dtype == GgmlType::Q8_0 && cols % 32 == 0 {
         return Ok(WeightMatrix::Q8_0(gguf.read_tensor_q8_0_matrix(name)?));
     }
@@ -313,6 +324,14 @@ impl<B: Backend> LlamaModel<B> {
         let hidden_dim = get_usize("embedding_length")?;
         let ffn_dim = get_usize("feed_forward_length")?;
         let num_heads = get_usize("attention.head_count")?;
+        if hidden_dim == 0 || num_heads == 0 || hidden_dim % num_heads != 0 {
+            return Err(NyrakError::InvalidData {
+                context: "LlamaModel::from_gguf_with_prefix",
+                message: format!(
+                    "invalid hidden_dim ({hidden_dim}) / num_heads ({num_heads})"
+                ),
+            });
+        }
         let num_kv_heads = gguf
             .metadata
             .get(&format!("{prefix}.attention.head_count_kv"))
@@ -320,6 +339,14 @@ impl<B: Backend> LlamaModel<B> {
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(num_heads);
+        if num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
+            return Err(NyrakError::InvalidData {
+                context: "LlamaModel::from_gguf_with_prefix",
+                message: format!(
+                    "invalid num_kv_heads ({num_kv_heads}) for num_heads ({num_heads})"
+                ),
+            });
+        }
         let context_len = gguf
             .metadata
             .get(&format!("{prefix}.context_length"))

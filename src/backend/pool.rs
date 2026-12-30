@@ -161,7 +161,6 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 struct SpinJob {
     func: fn(*const (), usize, usize),
     data: *const (),
-    total_chunks: usize,
 }
 
 unsafe impl Send for SpinJob {}
@@ -171,6 +170,8 @@ struct SpinShared {
     job: AtomicPtr<SpinJob>,
     gen: AtomicUsize,
     remaining: AtomicUsize,
+    busy: AtomicBool,
+    panicked: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -192,6 +193,7 @@ impl Drop for SpinOwner {
 /// Lock-free persistent spin-wait barrier pool for ultra-low-latency CPU matvecs.
 ///
 /// Zero `Mutex`, zero `Condvar`, and zero heap allocations per layer dispatch.
+/// Safe against concurrent `Clone` callers (`busy` spin-lock) and worker/caller panics.
 #[derive(Clone)]
 pub struct SpinPool {
     owner: Arc<SpinOwner>,
@@ -207,6 +209,8 @@ impl SpinPool {
             job: AtomicPtr::new(std::ptr::null_mut()),
             gen: AtomicUsize::new(0),
             remaining: AtomicUsize::new(0),
+            busy: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
 
@@ -229,8 +233,8 @@ impl SpinPool {
 
     /// Runs `f(chunk_idx)` across `num_threads` workers for `chunk_idx in 0..total_chunks`.
     ///
-    /// # Safety contract (enforced internally)
-    /// `SpinPool` blocks until all spawned workers complete before returning and dropping `f`.
+    /// Guarantees every worker finishes reading borrowed stack data before returning,
+    /// even if a task panics on either the caller or a worker thread.
     pub fn parallel_for<F>(&self, total_chunks: usize, f: F)
     where
         F: Fn(usize) + Sync,
@@ -253,27 +257,49 @@ impl SpinPool {
             }
         }
 
+        let shared = &self.owner.shared;
+
+        // Serialize concurrent callers on cloned `SpinPool` handles without a Mutex.
+        while shared
+            .busy
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+
         let ctx: (&F, usize) = (&f, total_chunks);
         let mut job = SpinJob {
             func: trampoline::<F>,
             data: (&ctx as *const (&F, usize)) as *const (),
-            total_chunks,
         };
 
-        let shared = &self.owner.shared;
         let worker_count = self.num_threads - 1;
+        shared.panicked.store(false, Ordering::Relaxed);
         shared.remaining.store(worker_count, Ordering::Relaxed);
         shared.job.store(&mut job, Ordering::Release);
         shared.gen.fetch_add(1, Ordering::Release);
 
-        // Caller participates as worker 0.
-        trampoline::<F>(job.data, 0, self.num_threads);
+        // Caller participates as worker 0, catching panics so we still wait for workers before unwinding.
+        let caller_res = catch_unwind(AssertUnwindSafe(|| {
+            trampoline::<F>(job.data, 0, self.num_threads);
+        }));
 
-        // Spin-wait until all worker threads finish reading `job` & `ctx`.
+        // Always wait until every worker stops reading `job` and `ctx`.
         while shared.remaining.load(Ordering::Acquire) != 0 {
             std::hint::spin_loop();
         }
         shared.job.store(std::ptr::null_mut(), Ordering::Release);
+        let worker_panicked = shared.panicked.swap(false, Ordering::Relaxed);
+        shared.busy.store(false, Ordering::Release);
+
+        if let Err(payload) = caller_res {
+            std::panic::resume_unwind(payload);
+        }
+        assert!(
+            !worker_panicked,
+            "SpinPool worker task panicked during parallel_for"
+        );
     }
 }
 
@@ -304,8 +330,12 @@ fn spin_worker_loop(shared: Arc<SpinShared>, worker_id: usize, num_threads: usiz
         if !job_ptr.is_null() {
             // SAFETY: caller blocks until `remaining` reaches 0 before dropping `job`.
             let job = unsafe { &*job_ptr };
-            let _ = job.total_chunks;
-            (job.func)(job.data, worker_id, num_threads);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                (job.func)(job.data, worker_id, num_threads);
+            }));
+            if res.is_err() {
+                shared.panicked.store(true, Ordering::Release);
+            }
             shared.remaining.fetch_sub(1, Ordering::Release);
         }
     }

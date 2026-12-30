@@ -82,7 +82,14 @@ where
     let gamma = gamma.max(1);
     let vocab_size = target.config().vocab_size;
     let max_ctx = draft.config().context_len.min(target.config().context_len);
-    let prefill_len = prompt_tokens.len().min(max_ctx);
+    if prompt_tokens.len() > max_ctx {
+        return Err(NyrakError::OutOfBounds {
+            context: "generate_speculative (prompt exceeds context_len)",
+            index: prompt_tokens.len(),
+            len: max_ctx,
+        });
+    }
+    let prefill_len = prompt_tokens.len();
 
     let mut draft_logits = vec![0.0f32; vocab_size];
     let mut target_logits = vec![0.0f32; vocab_size];

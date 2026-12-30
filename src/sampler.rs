@@ -70,17 +70,36 @@ impl Sampler {
             });
         }
 
-        // Greedy path when temperature <= 0 or top_k == 1.
-        if self.config.temperature <= 0.0 || self.config.top_k == 1 {
+        // Greedy path when temperature is effectively zero or top_k == 1.
+        if self.config.temperature < 1e-6 || self.config.top_k == 1 {
             let mut best_idx = 0usize;
             let mut best_val = logits[0];
             for (i, &v) in logits.iter().enumerate().skip(1) {
-                if v > best_val {
+                if v.is_nan() {
+                    return Err(NyrakError::InvalidData {
+                        context: "Sampler::sample",
+                        message: "logit contains NaN".to_string(),
+                    });
+                }
+                if v > best_val || best_val.is_nan() {
                     best_val = v;
                     best_idx = i;
                 }
             }
+            if best_val.is_nan() {
+                return Err(NyrakError::InvalidData {
+                    context: "Sampler::sample",
+                    message: "logit contains NaN".to_string(),
+                });
+            }
             return Ok(best_idx);
+        }
+
+        if logits.iter().any(|v| v.is_nan()) {
+            return Err(NyrakError::InvalidData {
+                context: "Sampler::sample",
+                message: "logits contain NaN".to_string(),
+            });
         }
 
         let inv_temp = 1.0 / self.config.temperature;
@@ -105,6 +124,12 @@ impl Sampler {
         for (_, v) in &mut self.candidates {
             *v = (*v - max_logit).exp();
             sum += *v;
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(NyrakError::InvalidData {
+                context: "Sampler::sample",
+                message: "non-finite softmax normalization sum".to_string(),
+            });
         }
         let inv_sum = 1.0 / sum;
         for (_, v) in &mut self.candidates {

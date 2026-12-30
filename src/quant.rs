@@ -517,11 +517,18 @@ impl Q4KMatrix {
     }
 
     pub fn dequantize_row(&self, row: usize, out: &mut [f32]) -> Result<()> {
-        if row >= self.rows || out.len() != self.cols {
+        if row >= self.rows {
             return Err(NyrakError::OutOfBounds {
                 context: "Q4KMatrix::dequantize_row",
                 index: row,
                 len: self.rows,
+            });
+        }
+        if out.len() != self.cols {
+            return Err(NyrakError::ShapeMismatch {
+                context: "Q4KMatrix::dequantize_row",
+                expected: format!("out len {}", self.cols),
+                got: format!("out len {}", out.len()),
             });
         }
         let bpr = self.blocks_per_row();
@@ -640,11 +647,18 @@ impl Q6KMatrix {
     }
 
     pub fn dequantize_row(&self, row: usize, out: &mut [f32]) -> Result<()> {
-        if row >= self.rows || out.len() != self.cols {
+        if row >= self.rows {
             return Err(NyrakError::OutOfBounds {
                 context: "Q6KMatrix::dequantize_row",
                 index: row,
                 len: self.rows,
+            });
+        }
+        if out.len() != self.cols {
+            return Err(NyrakError::ShapeMismatch {
+                context: "Q6KMatrix::dequantize_row",
+                expected: format!("out len {}", self.cols),
+                got: format!("out len {}", out.len()),
             });
         }
         let bpr = self.blocks_per_row();
