@@ -9,6 +9,12 @@ pub struct SamplerConfig {
     pub top_k: usize,
     /// Nucleus sampling cumulative probability threshold in `(0.0, 1.0]`.
     pub top_p: f32,
+    /// Minimum probability relative to the top token (0.0 disables min-p).
+    pub min_p: f32,
+    /// Multiplicative repetition penalty for recently seen tokens (`1.0` disables).
+    pub repeat_penalty: f32,
+    /// Number of recent tokens scanned for `repeat_penalty`.
+    pub repeat_last_n: usize,
     /// Seed for deterministic pseudo-random sampling.
     pub seed: u64,
 }
@@ -19,6 +25,9 @@ impl Default for SamplerConfig {
             temperature: 0.0,
             top_k: 40,
             top_p: 0.9,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
             seed: 42,
         }
     }
@@ -30,6 +39,7 @@ pub struct Sampler {
     config: SamplerConfig,
     rng_state: u64,
     candidates: Vec<(usize, f32)>,
+    penalized: Vec<f32>,
 }
 
 impl Sampler {
@@ -43,6 +53,7 @@ impl Sampler {
             config,
             rng_state: seed,
             candidates: Vec::new(),
+            penalized: Vec::new(),
         }
     }
 
@@ -63,6 +74,11 @@ impl Sampler {
 
     /// Selects the next token ID from a slice of raw logits.
     pub fn sample(&mut self, logits: &[f32]) -> Result<usize> {
+        self.sample_with_history(logits, &[])
+    }
+
+    /// Selects the next token ID while applying optional `repeat_penalty` over `recent_tokens`.
+    pub fn sample_with_history(&mut self, logits: &[f32], recent_tokens: &[usize]) -> Result<usize> {
         if logits.is_empty() {
             return Err(NyrakError::InvalidData {
                 context: "Sampler::sample",
@@ -70,11 +86,34 @@ impl Sampler {
             });
         }
 
+        // Apply repetition penalty in a reusable scratch buffer when enabled.
+        let active_logits: &[f32] = if self.config.repeat_penalty > 1.0
+            && self.config.repeat_last_n > 0
+            && !recent_tokens.is_empty()
+        {
+            self.penalized.clear();
+            self.penalized.extend_from_slice(logits);
+            let start = recent_tokens.len().saturating_sub(self.config.repeat_last_n);
+            let rp = self.config.repeat_penalty;
+            for &tok in &recent_tokens[start..] {
+                if let Some(v) = self.penalized.get_mut(tok) {
+                    if *v > 0.0 {
+                        *v /= rp;
+                    } else {
+                        *v *= rp;
+                    }
+                }
+            }
+            &self.penalized
+        } else {
+            logits
+        };
+
         // Greedy path when temperature is effectively zero or top_k == 1.
         if self.config.temperature < 1e-6 || self.config.top_k == 1 {
             let mut best_idx = 0usize;
-            let mut best_val = logits[0];
-            for (i, &v) in logits.iter().enumerate().skip(1) {
+            let mut best_val = active_logits[0];
+            for (i, &v) in active_logits.iter().enumerate().skip(1) {
                 if v.is_nan() {
                     return Err(NyrakError::InvalidData {
                         context: "Sampler::sample",
@@ -95,7 +134,7 @@ impl Sampler {
             return Ok(best_idx);
         }
 
-        if logits.iter().any(|v| v.is_nan()) {
+        if active_logits.iter().any(|v| v.is_nan()) {
             return Err(NyrakError::InvalidData {
                 context: "Sampler::sample",
                 message: "logits contain NaN".to_string(),
@@ -104,19 +143,19 @@ impl Sampler {
 
         let inv_temp = 1.0 / self.config.temperature;
         self.candidates.clear();
-        self.candidates.reserve(logits.len());
-        for (i, &v) in logits.iter().enumerate() {
+        self.candidates.reserve(active_logits.len());
+        for (i, &v) in active_logits.iter().enumerate() {
             self.candidates.push((i, v * inv_temp));
         }
 
-        // Sort descending by scaled logit.
-        self.candidates
-            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-        // Top-k truncation.
+        // O(V) partial selection for top-k instead of full O(V log V) sort on 32K-128K vocabs.
         if self.config.top_k > 0 && self.config.top_k < self.candidates.len() {
-            self.candidates.truncate(self.config.top_k);
+            let k = self.config.top_k;
+            self.candidates
+                .select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+            self.candidates.truncate(k);
         }
+        self.candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
         // Numerically stable softmax over remaining candidates.
         let max_logit = self.candidates[0].1;
@@ -136,6 +175,20 @@ impl Sampler {
             *v *= inv_sum;
         }
 
+        // Min-P cutoff relative to the highest probability token.
+        if self.config.min_p > 0.0 && self.config.min_p < 1.0 {
+            let threshold = self.candidates[0].1 * self.config.min_p;
+            let mut keep = 1usize;
+            for &(_, p) in &self.candidates[1..] {
+                if p >= threshold {
+                    keep += 1;
+                } else {
+                    break;
+                }
+            }
+            self.candidates.truncate(keep);
+        }
+
         // Top-p (nucleus) cutoff.
         if self.config.top_p > 0.0 && self.config.top_p < 1.0 {
             let mut cum = 0.0f32;
@@ -148,9 +201,11 @@ impl Sampler {
                 }
             }
             self.candidates.truncate(keep);
+        }
 
-            // Renormalize kept probabilities.
-            let kept_sum: f32 = self.candidates.iter().map(|&(_, p)| p).sum();
+        // Renormalize kept probabilities after min-p / top-p truncation.
+        let kept_sum: f32 = self.candidates.iter().map(|&(_, p)| p).sum();
+        if kept_sum > 0.0 && kept_sum.is_finite() {
             let inv_kept = 1.0 / kept_sum;
             for (_, p) in &mut self.candidates {
                 *p *= inv_kept;

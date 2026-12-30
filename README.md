@@ -4,14 +4,14 @@
 
 <p align="center">
   <strong>A tiny, zero-dependency, hardware-aware CPU inference framework for open LLMs and SLMs.</strong><br/>
-  Single ~1.05 MiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
+  Single ~1.09 MiB binary · Offline Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
 </p>
 
 <p align="center">
   <a href="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/Parvathy333/nyrak/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Parvathy333/nyrak?color=c9623b" /></a>
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-44%20passed-22c55e" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-48%20passed-22c55e" />
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-38bdf8" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
@@ -222,6 +222,7 @@ src/
 ├── gguf.rs                   # Streaming GGUF v2/v3 parser (F32/F16/Q8_0/Q4_0/Q5_0/Q5_1/Q4_K/Q6_K)
 ├── tokenizer.rs              # SentencePiece + GPT-2 ByteLevel BPE tokenizer
 ├── sampler.rs                # Greedy, temperature, top-k, top-p + NaN guards + xorshift64 PRNG
+├── chat.rs                   # Built-in chat templates (ChatML, Llama3, Zephyr, Gemma, Phi3)
 ├── deepseek.rs               # DeepSeek-V2/V3/R1 MLA + dense/MoE runtime
 ├── llama.rs                  # Unified modern decoder (Llama/Qwen2-3/Gemma1-3/Phi3-4/MoE)
 ├── gpt.rs                    # GPT-family runtime + LayerNorm + learned pos + exact GELU
@@ -233,7 +234,7 @@ src/
 ├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI entry point
-tests/                        # 44 unit & integration tests across 9 test files
+tests/                        # 48 unit & integration tests across 10 test files
 CONTRIBUTING.md               # Contribution guidelines
 SECURITY.md                   # Local trust boundary & security reporting
 LICENSE                       # MIT License
@@ -257,5 +258,5 @@ LICENSE                       # MIT License
 - Released under the [MIT License](LICENSE).
 
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>44/44 tests passing</strong> · Windows · Linux · macOS
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>48/48 tests passing</strong> · Windows · Linux · macOS
 </p>

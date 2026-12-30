@@ -1,4 +1,4 @@
-use crate::backend::Backend;
+use crate::backend::{Backend, PreQuantQ8};
 use crate::error::{NyrakError, Result};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::model::{Architecture, Model, ModelConfig};
@@ -93,6 +93,30 @@ impl WeightMatrix {
             Self::Q4K(m) => backend.matvec_q4_k(m, x, y),
             Self::Q6K(m) => backend.matvec_q6_k(m, x, y),
         }
+    }
+
+    /// Matrix-vector multiply reusing pre-quantized `PreQuantQ8` activations (avoids redundant quantizing).
+    #[inline]
+    pub fn matvec_preq<B: Backend>(
+        &self,
+        backend: &B,
+        x: &[f32],
+        x_q8: Option<&PreQuantQ8>,
+        y: &mut [f32],
+    ) -> Result<()> {
+        match (self, x_q8) {
+            (Self::F32 { data, rows, cols }, _) => backend.matvec(data, *rows, *cols, x, y),
+            (Self::Q8_0(m), Some(q)) => backend.matvec_q8_0_preq(m, q, y),
+            (Self::Q4_0(m), Some(q)) => backend.matvec_q4_0_preq(m, q, y),
+            (Self::Q4K(m), Some(q)) => backend.matvec_q4_k_preq(m, q, y),
+            (Self::Q6K(m), Some(q)) => backend.matvec_q6_k_preq(m, q, y),
+            _ => self.matvec(backend, x, y),
+        }
+    }
+
+    #[inline]
+    pub fn is_quantized(&self) -> bool {
+        !matches!(self, Self::F32 { .. })
     }
 
     #[inline]
@@ -298,15 +322,37 @@ struct LlamaState {
     moe_tmp: Vec<f32>,
     moe_logits: Vec<f32>,
     scores: Vec<f32>,
+    xb_q8: PreQuantQ8,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
+    /// Precomputed RoPE cos/sin table for `[context_len, rope_dim / 2]` (global theta).
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
 }
 
 impl LlamaState {
-    fn new(cfg: &ModelConfig, head_dim: usize, max_moe_ffn: usize, max_experts: usize) -> Self {
+    fn new(
+        cfg: &ModelConfig,
+        head_dim: usize,
+        rope_dim: usize,
+        max_moe_ffn: usize,
+        max_experts: usize,
+    ) -> Self {
         let q_dim = cfg.num_heads * head_dim;
         let kv_dim = cfg.num_kv_heads * head_dim;
         let kv_cap = cfg.context_len * kv_dim;
+        let half = rope_dim / 2;
+        let mut rope_cos = Vec::with_capacity(cfg.context_len * half);
+        let mut rope_sin = Vec::with_capacity(cfg.context_len * half);
+        for pos in 0..cfg.context_len {
+            let pos_f = pos as f32;
+            for i in 0..half {
+                let freq = pos_f / cfg.rope_theta.powf((2 * i) as f32 / rope_dim as f32);
+                let (s, c) = freq.sin_cos();
+                rope_cos.push(c);
+                rope_sin.push(s);
+            }
+        }
         Self {
             x: vec![0.0; cfg.hidden_dim],
             xb: vec![0.0; cfg.hidden_dim],
@@ -322,17 +368,52 @@ impl LlamaState {
             moe_tmp: vec![0.0; cfg.hidden_dim],
             moe_logits: vec![0.0; max_experts],
             scores: vec![0.0; cfg.context_len],
+            xb_q8: PreQuantQ8::default(),
             k_cache: vec![vec![0.0; kv_cap]; cfg.num_layers],
             v_cache: vec![vec![0.0; kv_cap]; cfg.num_layers],
+            rope_cos,
+            rope_sin,
         }
     }
 
     fn reset(&mut self) {
-        for layer_k in &mut self.k_cache {
-            layer_k.fill(0.0);
-        }
-        for layer_v in &mut self.v_cache {
-            layer_v.fill(0.0);
+        // Zero-cost reset: causal attention only reads indices `0..=pos` written during the current run.
+    }
+}
+
+/// Applies RoPE using a precomputed `(cos, sin)` row for `pos` (zero `powf` / `sin_cos` overhead).
+#[inline]
+fn apply_rope_cached(
+    vec: &mut [f32],
+    head_dim: usize,
+    rope_dim: usize,
+    cos_row: &[f32],
+    sin_row: &[f32],
+    mode: RopeMode,
+) {
+    let half = rope_dim / 2;
+    for head in vec.chunks_exact_mut(head_dim) {
+        match mode {
+            RopeMode::Interleaved => {
+                for i in 0..half {
+                    let c = cos_row[i];
+                    let s = sin_row[i];
+                    let x0 = head[2 * i];
+                    let x1 = head[2 * i + 1];
+                    head[2 * i] = x0 * c - x1 * s;
+                    head[2 * i + 1] = x0 * s + x1 * c;
+                }
+            }
+            RopeMode::NeoX => {
+                for i in 0..half {
+                    let c = cos_row[i];
+                    let s = sin_row[i];
+                    let x0 = head[i];
+                    let x1 = head[i + half];
+                    head[i] = x0 * c - x1 * s;
+                    head[i + half] = x0 * s + x1 * c;
+                }
+            }
         }
     }
 }
@@ -780,7 +861,8 @@ impl<B: Backend> LlamaModel<B> {
             }
         }
 
-        let state = LlamaState::new(&config, head_dim, max_moe_ffn, max_experts);
+        let rope_dim = options.rope_dim.unwrap_or(head_dim);
+        let state = LlamaState::new(&config, head_dim, rope_dim, max_moe_ffn, max_experts);
         Ok(Self {
             config,
             weights,
@@ -1184,9 +1266,20 @@ impl<B: Backend> Model for LlamaModel<B> {
                 &mut self.state.xb,
             )?;
 
-            layer.wq.matvec(&self.backend, &self.state.xb, &mut self.state.q)?;
-            layer.wk.matvec(&self.backend, &self.state.xb, &mut self.state.k)?;
-            layer.wv.matvec(&self.backend, &self.state.xb, &mut self.state.v)?;
+            // Quantize `xb` ONCE and share across wq, wk, wv (3x fewer quantizations per layer!).
+            let use_preq = dim % 32 == 0
+                && (layer.wq.is_quantized() || layer.wk.is_quantized() || layer.wv.is_quantized());
+            if use_preq {
+                self.backend.quantize_q8(&self.state.xb, &mut self.state.xb_q8)?;
+                let q8 = Some(&self.state.xb_q8);
+                layer.wq.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.q)?;
+                layer.wk.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.k)?;
+                layer.wv.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.v)?;
+            } else {
+                layer.wq.matvec(&self.backend, &self.state.xb, &mut self.state.q)?;
+                layer.wk.matvec(&self.backend, &self.state.xb, &mut self.state.k)?;
+                layer.wv.matvec(&self.backend, &self.state.xb, &mut self.state.v)?;
+            }
 
             if let Some(b) = &ex.q_bias {
                 for (q, &bv) in self.state.q.iter_mut().zip(b.iter()) {
@@ -1220,13 +1313,30 @@ impl<B: Backend> Model for LlamaModel<B> {
                 }
             }
 
-            let theta = ex.rope_theta.unwrap_or(self.config.rope_theta);
-            if rope_dim == head_dim && self.rope_mode == RopeMode::Interleaved {
-                self.backend.rope(&mut self.state.q, pos, head_dim, theta)?;
-                self.backend.rope(&mut self.state.k, pos, head_dim, theta)?;
+            if let Some(local_theta) = ex.rope_theta {
+                apply_rope_with_dim(
+                    &mut self.state.q,
+                    pos,
+                    head_dim,
+                    rope_dim,
+                    local_theta,
+                    self.rope_mode,
+                )?;
+                apply_rope_with_dim(
+                    &mut self.state.k,
+                    pos,
+                    head_dim,
+                    rope_dim,
+                    local_theta,
+                    self.rope_mode,
+                )?;
             } else {
-                apply_rope_with_dim(&mut self.state.q, pos, head_dim, rope_dim, theta, self.rope_mode)?;
-                apply_rope_with_dim(&mut self.state.k, pos, head_dim, rope_dim, theta, self.rope_mode)?;
+                let half = rope_dim / 2;
+                let off = pos * half;
+                let cos_row = &self.state.rope_cos[off..off + half];
+                let sin_row = &self.state.rope_sin[off..off + half];
+                apply_rope_cached(&mut self.state.q, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
+                apply_rope_cached(&mut self.state.k, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
             }
 
             let cache_offset = pos * kv_dim;
@@ -1302,8 +1412,18 @@ impl<B: Backend> Model for LlamaModel<B> {
                     &mut self.state.moe_logits,
                 )?;
             } else {
-                layer.w_gate.matvec(&self.backend, &self.state.xb, &mut self.state.hb)?;
-                layer.w_up.matvec(&self.backend, &self.state.xb, &mut self.state.hb2)?;
+                // Quantize `xb` ONCE and share across w_gate and w_up (2x fewer quantizations!).
+                let use_preq = dim % 32 == 0
+                    && (layer.w_gate.is_quantized() || layer.w_up.is_quantized());
+                if use_preq {
+                    self.backend.quantize_q8(&self.state.xb, &mut self.state.xb_q8)?;
+                    let q8 = Some(&self.state.xb_q8);
+                    layer.w_gate.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.hb)?;
+                    layer.w_up.matvec_preq(&self.backend, &self.state.xb, q8, &mut self.state.hb2)?;
+                } else {
+                    layer.w_gate.matvec(&self.backend, &self.state.xb, &mut self.state.hb)?;
+                    layer.w_up.matvec(&self.backend, &self.state.xb, &mut self.state.hb2)?;
+                }
                 apply_activation(&mut self.state.hb, self.options.ffn_activation, &self.backend);
                 for i in 0..ffn_dim {
                     self.state.hb[i] *= self.state.hb2[i];

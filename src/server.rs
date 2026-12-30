@@ -378,11 +378,24 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
     let prompt_tokens = cached
         .tokenizer
         .encode(&prompt, cached.tokenizer.bos_id.is_some());
+    let min_p = fields
+        .get("min_p")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let repeat_penalty = fields
+        .get("repeat_penalty")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(1.0, 2.5);
     let mut sampler = Sampler::new(SamplerConfig {
         temperature,
         top_k,
         top_p,
+        min_p,
+        repeat_penalty,
         seed,
+        ..SamplerConfig::default()
     });
     let weights_bytes = cached.model.weights_byte_size();
     let arch = cached.model.arch_name();
@@ -428,11 +441,15 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
     match res {
         Ok((_, stats)) => {
             let done = format!(
-                "{{\"prompt_tokens\":{},\"generated_tokens\":{},\"elapsed_secs\":{:.6},\"tokens_per_sec\":{:.2},\"weight_bytes\":{weights_bytes},\"arch\":\"{}\"}}",
+                "{{\"prompt_tokens\":{},\"generated_tokens\":{},\"prefill_secs\":{:.6},\"decode_secs\":{:.6},\"elapsed_secs\":{:.6},\"pp_tokens_per_sec\":{:.2},\"tg_tokens_per_sec\":{:.2},\"tokens_per_sec\":{:.2},\"weight_bytes\":{weights_bytes},\"arch\":\"{}\"}}",
                 stats.prompt_tokens,
                 stats.generated_tokens,
+                stats.prefill_secs,
+                stats.decode_secs,
                 stats.elapsed_secs,
-                stats.tokens_per_sec(),
+                stats.prefill_tokens_per_sec(),
+                stats.decode_tokens_per_sec(),
+                stats.decode_tokens_per_sec(),
                 escape_json(arch)
             );
             let _ = write_sse_event(writer, "done", &done);

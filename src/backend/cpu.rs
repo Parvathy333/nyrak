@@ -1,9 +1,9 @@
 use crate::backend::pool::SpinPool;
 use crate::backend::simd::dot_f32_fast;
-use crate::backend::Backend;
+use crate::backend::{Backend, PreQuantQ8};
 use crate::error::{NyrakError, Result};
 use crate::quant::{
-    self, quantize_f32_to_q8_0, Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Block, Q8_0Matrix,
+    self, quantize_f32_to_q8_0_with_sums, Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Block, Q8_0Matrix,
 };
 use std::cell::RefCell;
 
@@ -13,6 +13,7 @@ pub struct CpuBackend {
     num_threads: usize,
     pool: Option<SpinPool>,
     x_q8_scratch: RefCell<Vec<Q8_0Block>>,
+    x_sum_scratch: RefCell<Vec<i32>>,
 }
 
 impl std::fmt::Debug for CpuBackend {
@@ -33,6 +34,7 @@ impl CpuBackend {
             num_threads: t,
             pool,
             x_q8_scratch: RefCell::new(Vec::new()),
+            x_sum_scratch: RefCell::new(Vec::new()),
         }
     }
 
@@ -67,13 +69,9 @@ impl CpuBackend {
         };
 
         let threads = pool.num_threads();
-        let chunk_rows = rows.div_ceil(threads).max(2);
-        // Align chunk_rows to even count for 2-row tiled kernels.
-        let chunk_rows = if chunk_rows % 2 == 1 && chunk_rows > 1 {
-            chunk_rows + 1
-        } else {
-            chunk_rows
-        };
+        let chunk_rows = rows.div_ceil(threads).max(4);
+        // Align chunk_rows to multiple of 4 so 4-row tiled AVX2 kernels stay saturated.
+        let chunk_rows = (chunk_rows + 3) & !3;
         let total_chunks = rows.div_ceil(chunk_rows);
         let y_ptr = y.as_mut_ptr() as usize;
         let y_len = y.len();
@@ -159,8 +157,24 @@ impl Backend for CpuBackend {
             });
         }
         let mut x_q8 = self.x_q8_scratch.borrow_mut();
-        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let mut x_sums = self.x_sum_scratch.borrow_mut();
+        quantize_f32_to_q8_0_with_sums(x, &mut x_q8, &mut x_sums)?;
         let x_slice: &[Q8_0Block] = &x_q8;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q8_0_range(w, x_slice, start, y_chunk);
+        });
+        Ok(())
+    }
+
+    fn matvec_q8_0_preq(&self, w: &Q8_0Matrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        if x_q8.blocks.len() * 32 != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q8_0_preq",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x_q8.blocks.len() * 32, y.len()),
+            });
+        }
+        let x_slice: &[Q8_0Block] = &x_q8.blocks;
         self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
             quant::matvec_q8_0_range(w, x_slice, start, y_chunk);
         });
@@ -176,10 +190,28 @@ impl Backend for CpuBackend {
             });
         }
         let mut x_q8 = self.x_q8_scratch.borrow_mut();
-        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let mut x_sums = self.x_sum_scratch.borrow_mut();
+        quantize_f32_to_q8_0_with_sums(x, &mut x_q8, &mut x_sums)?;
         let x_slice: &[Q8_0Block] = &x_q8;
+        let s_slice: &[i32] = &x_sums;
         self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
-            quant::matvec_q4_0_range(w, x_slice, start, y_chunk);
+            quant::matvec_q4_0_range_fast(w, x_slice, s_slice, start, y_chunk);
+        });
+        Ok(())
+    }
+
+    fn matvec_q4_0_preq(&self, w: &Q4_0Matrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        if x_q8.blocks.len() * 32 != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q4_0_preq",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x_q8.blocks.len() * 32, y.len()),
+            });
+        }
+        let x_slice: &[Q8_0Block] = &x_q8.blocks;
+        let s_slice: &[i32] = &x_q8.sums;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q4_0_range_fast(w, x_slice, s_slice, start, y_chunk);
         });
         Ok(())
     }
@@ -193,10 +225,28 @@ impl Backend for CpuBackend {
             });
         }
         let mut x_q8 = self.x_q8_scratch.borrow_mut();
-        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let mut x_sums = self.x_sum_scratch.borrow_mut();
+        quantize_f32_to_q8_0_with_sums(x, &mut x_q8, &mut x_sums)?;
         let x_slice: &[Q8_0Block] = &x_q8;
+        let s_slice: &[i32] = &x_sums;
         self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
-            quant::matvec_q4_k_range(w, x_slice, start, y_chunk);
+            quant::matvec_q4_k_range_fast(w, x_slice, s_slice, start, y_chunk);
+        });
+        Ok(())
+    }
+
+    fn matvec_q4_k_preq(&self, w: &Q4KMatrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        if x_q8.blocks.len() * 32 != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q4_k_preq",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x_q8.blocks.len() * 32, y.len()),
+            });
+        }
+        let x_slice: &[Q8_0Block] = &x_q8.blocks;
+        let s_slice: &[i32] = &x_q8.sums;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q4_k_range_fast(w, x_slice, s_slice, start, y_chunk);
         });
         Ok(())
     }
@@ -210,8 +260,24 @@ impl Backend for CpuBackend {
             });
         }
         let mut x_q8 = self.x_q8_scratch.borrow_mut();
-        quantize_f32_to_q8_0(x, &mut x_q8)?;
+        let mut x_sums = self.x_sum_scratch.borrow_mut();
+        quantize_f32_to_q8_0_with_sums(x, &mut x_q8, &mut x_sums)?;
         let x_slice: &[Q8_0Block] = &x_q8;
+        self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
+            quant::matvec_q6_k_range(w, x_slice, start, y_chunk);
+        });
+        Ok(())
+    }
+
+    fn matvec_q6_k_preq(&self, w: &Q6KMatrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        if x_q8.blocks.len() * 32 != w.cols() || y.len() != w.rows() {
+            return Err(NyrakError::ShapeMismatch {
+                context: "matvec_q6_k_preq",
+                expected: format!("x len {}, y len {}", w.cols(), w.rows()),
+                got: format!("x len {}, y len {}", x_q8.blocks.len() * 32, y.len()),
+            });
+        }
+        let x_slice: &[Q8_0Block] = &x_q8.blocks;
         self.parallel_rows(w.rows(), w.cols(), y, |start, y_chunk| {
             quant::matvec_q6_k_range(w, x_slice, start, y_chunk);
         });

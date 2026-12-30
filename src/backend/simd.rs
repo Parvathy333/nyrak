@@ -753,11 +753,545 @@ unsafe fn dot_row_q6_k_q8_0_avx2_fma(
                 );
                 let s0 = d * (sc_s[k * 2] as f32) * xb.scale;
                 let s1 = d * (sc_s[k * 2 + 1] as f32) * xb.scale;
-                let scale_v = _mm256_set_ps(s1, s1, s1, s1, s0, s0, s0, s0);
+                let scale_v = _mm256_setr_m128(_mm_set1_ps(s0), _mm_set1_ps(s1));
                 acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), scale_v, acc);
             }
         }
     }
 
     hsum256_ps(acc)
+}
+
+/// Fast AVX2 quantization of FP32 activations into `Q8_0Block`s + per-block `i32` sums.
+///
+/// Precomputing `sum_x` once per activation block allows unsigned `Q4_0 × Q8_0` and `Q4_K × Q8_0`
+/// kernels to skip `sub_epi8`, `sign_epi8`, and redundant `maddubs(1, x)` operations entirely.
+#[inline]
+pub fn quantize_q8_0_with_sums_fast(
+    x: &[f32],
+    out: &mut Vec<crate::quant::Q8_0Block>,
+    sums: &mut Vec<i32>,
+) {
+    let nb = x.len() / 32;
+    out.clear();
+    out.reserve(nb);
+    sums.clear();
+    sums.reserve(nb);
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        unsafe {
+            quantize_q8_0_with_sums_avx2(x, out, sums);
+            return;
+        }
+    }
+    for chunk in x.chunks_exact(32) {
+        let arr: &[f32; 32] = chunk.try_into().expect("chunk size is 32");
+        let b = crate::quant::Q8_0Block::from_f32(arr);
+        let mut s = 0i32;
+        for &v in &b.q {
+            s += v as i32;
+        }
+        out.push(b);
+        sums.push(s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn quantize_q8_0_with_sums_avx2(
+    x: &[f32],
+    out: &mut Vec<crate::quant::Q8_0Block>,
+    sums: &mut Vec<i32>,
+) {
+    use std::arch::x86_64::*;
+
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+    for chunk in x.chunks_exact(32) {
+        let p = chunk.as_ptr();
+        let v0 = _mm256_loadu_ps(p);
+        let v1 = _mm256_loadu_ps(p.add(8));
+        let v2 = _mm256_loadu_ps(p.add(16));
+        let v3 = _mm256_loadu_ps(p.add(24));
+
+        let m0 = _mm256_and_ps(v0, abs_mask);
+        let m1 = _mm256_and_ps(v1, abs_mask);
+        let m2 = _mm256_and_ps(v2, abs_mask);
+        let m3 = _mm256_and_ps(v3, abs_mask);
+        let m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+        let m_hi = _mm256_extractf128_ps(m, 1);
+        let m128 = _mm_max_ps(_mm256_castps256_ps128(m), m_hi);
+        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 0x1));
+        let max_abs = _mm_cvtss_f32(m32);
+
+        if max_abs == 0.0 {
+            out.push(crate::quant::Q8_0Block { scale: 0.0, q: [0; 32] });
+            sums.push(0);
+            continue;
+        }
+        let scale = max_abs / 127.0;
+        let inv_v = _mm256_set1_ps(127.0 / max_abs);
+
+        let i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, inv_v));
+        let i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, inv_v));
+        let i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, inv_v));
+        let i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, inv_v));
+
+        // Sum in i32 directly (avoids maddubs trick and gives exact sum_x).
+        let sv = _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3));
+        let s128 = _mm_add_epi32(_mm256_castsi256_si128(sv), _mm256_extracti128_si256(sv, 1));
+        let s64 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0b10_11_00_01));
+        let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, 0b01_00_11_10));
+        let sum_x = _mm_cvtsi128_si32(s32);
+
+        // Pack 4x i32x8 -> i16x16 -> i8x32 in natural order.
+        let p01 = _mm256_packs_epi32(i0, i1);
+        let p23 = _mm256_packs_epi32(i2, i3);
+        let p01_ord = _mm256_permute4x64_epi64(p01, 0b11_01_10_00);
+        let p23_ord = _mm256_permute4x64_epi64(p23, 0b11_01_10_00);
+        let packed = _mm256_packs_epi16(p01_ord, p23_ord);
+        let packed_ord = _mm256_permute4x64_epi64(packed, 0b11_01_10_00);
+
+        let mut q = [0i8; 32];
+        _mm256_storeu_si256(q.as_mut_ptr() as *mut __m256i, packed_ord);
+        out.push(crate::quant::Q8_0Block { scale, q });
+        sums.push(sum_x);
+    }
+}
+
+/// Unsigned `Q4_0 × Q8_0` single-row dot using precomputed `x_sums` (eliminates `sign_epi8`).
+#[inline]
+pub fn dot_row_q4_0_q8_0_unsigned(
+    w_blocks: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> f32 {
+    assert_eq!(w_blocks.len(), x_blocks.len());
+    assert_eq!(w_blocks.len(), x_sums.len());
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        return unsafe { dot_row_q4_0_q8_0_unsigned_avx2(w_blocks, x_blocks, x_sums) };
+    }
+    dot_row_q4_0_q8_0_scalar(w_blocks, x_blocks)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_row_q4_0_q8_0_unsigned_avx2(
+    w_blocks: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mask = _mm_set1_epi8(0x0F);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_ps();
+    let mut corr = 0.0f32;
+
+    for i in 0..x_blocks.len() {
+        let wb = &w_blocks[i];
+        let xb = &x_blocks[i];
+        let raw = _mm_loadu_si128(wb.qs.as_ptr() as *const __m128i);
+        let qw_u8 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(raw, 4), mask),
+            _mm_and_si128(raw, mask),
+        );
+        let qx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+        let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(qw_u8, qx), ones);
+        let ds = wb.scale * xb.scale;
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(ds), acc);
+        corr += ds * (x_sums[i] as f32);
+    }
+
+    hsum256_ps(acc) - 8.0 * corr
+}
+
+/// Unsigned 2-row tiled `Q4_0 × Q8_0` dot using precomputed `x_sums`.
+#[inline]
+pub fn dot_2rows_q4_0_q8_0_unsigned(
+    w0: &[crate::quant::Q4_0Block],
+    w1: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32) {
+    assert_eq!(w0.len(), x_blocks.len());
+    assert_eq!(w1.len(), x_blocks.len());
+    assert_eq!(w0.len(), x_sums.len());
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        return unsafe { dot_2rows_q4_0_q8_0_unsigned_avx2(w0, w1, x_blocks, x_sums) };
+    }
+    (
+        dot_row_q4_0_q8_0_scalar(w0, x_blocks),
+        dot_row_q4_0_q8_0_scalar(w1, x_blocks),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_2rows_q4_0_q8_0_unsigned_avx2(
+    w0: &[crate::quant::Q4_0Block],
+    w1: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mask = _mm_set1_epi8(0x0F);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut c0 = 0.0f32;
+    let mut c1 = 0.0f32;
+
+    for i in 0..x_blocks.len() {
+        let xb = &x_blocks[i];
+        let sx = x_sums[i] as f32;
+        let qx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+
+        let b0 = &w0[i];
+        let r0 = _mm_loadu_si128(b0.qs.as_ptr() as *const __m128i);
+        let qw0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r0, 4), mask), _mm_and_si128(r0, mask));
+        let ds0 = b0.scale * xb.scale;
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(qw0, qx), ones)), _mm256_set1_ps(ds0), acc0);
+        c0 += ds0 * sx;
+
+        let b1 = &w1[i];
+        let r1 = _mm_loadu_si128(b1.qs.as_ptr() as *const __m128i);
+        let qw1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r1, 4), mask), _mm_and_si128(r1, mask));
+        let ds1 = b1.scale * xb.scale;
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(qw1, qx), ones)), _mm256_set1_ps(ds1), acc1);
+        c1 += ds1 * sx;
+    }
+
+    (hsum256_ps(acc0) - 8.0 * c0, hsum256_ps(acc1) - 8.0 * c1)
+}
+
+/// Unsigned 4-row tiled `Q4_0 × Q8_0` dot (4× fewer activation loads, zero `sign_epi8`).
+#[inline]
+pub fn dot_4rows_q4_0_q8_0_unsigned(
+    w0: &[crate::quant::Q4_0Block],
+    w1: &[crate::quant::Q4_0Block],
+    w2: &[crate::quant::Q4_0Block],
+    w3: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32, f32, f32) {
+    assert_eq!(w0.len(), x_blocks.len());
+    assert_eq!(w1.len(), x_blocks.len());
+    assert_eq!(w2.len(), x_blocks.len());
+    assert_eq!(w3.len(), x_blocks.len());
+    assert_eq!(w0.len(), x_sums.len());
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        return unsafe { dot_4rows_q4_0_q8_0_unsigned_avx2(w0, w1, w2, w3, x_blocks, x_sums) };
+    }
+    (
+        dot_row_q4_0_q8_0_scalar(w0, x_blocks),
+        dot_row_q4_0_q8_0_scalar(w1, x_blocks),
+        dot_row_q4_0_q8_0_scalar(w2, x_blocks),
+        dot_row_q4_0_q8_0_scalar(w3, x_blocks),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_4rows_q4_0_q8_0_unsigned_avx2(
+    w0: &[crate::quant::Q4_0Block],
+    w1: &[crate::quant::Q4_0Block],
+    w2: &[crate::quant::Q4_0Block],
+    w3: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32, f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mask = _mm_set1_epi8(0x0F);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut c0 = 0.0f32;
+    let mut c1 = 0.0f32;
+    let mut c2 = 0.0f32;
+    let mut c3 = 0.0f32;
+
+    for i in 0..x_blocks.len() {
+        let xb = &x_blocks[i];
+        let xs = xb.scale;
+        let sx = x_sums[i] as f32;
+        let qx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+
+        let b0 = &w0[i];
+        let r0 = _mm_loadu_si128(b0.qs.as_ptr() as *const __m128i);
+        let qw0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r0, 4), mask), _mm_and_si128(r0, mask));
+        let ds0 = b0.scale * xs;
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(qw0, qx), ones)), _mm256_set1_ps(ds0), acc0);
+        c0 += ds0 * sx;
+
+        let b1 = &w1[i];
+        let r1 = _mm_loadu_si128(b1.qs.as_ptr() as *const __m128i);
+        let qw1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r1, 4), mask), _mm_and_si128(r1, mask));
+        let ds1 = b1.scale * xs;
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(qw1, qx), ones)), _mm256_set1_ps(ds1), acc1);
+        c1 += ds1 * sx;
+
+        let b2 = &w2[i];
+        let r2 = _mm_loadu_si128(b2.qs.as_ptr() as *const __m128i);
+        let qw2 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r2, 4), mask), _mm_and_si128(r2, mask));
+        let ds2 = b2.scale * xs;
+        acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(qw2, qx), ones)), _mm256_set1_ps(ds2), acc2);
+        c2 += ds2 * sx;
+
+        let b3 = &w3[i];
+        let r3 = _mm_loadu_si128(b3.qs.as_ptr() as *const __m128i);
+        let qw3 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r3, 4), mask), _mm_and_si128(r3, mask));
+        let ds3 = b3.scale * xs;
+        acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(qw3, qx), ones)), _mm256_set1_ps(ds3), acc3);
+        c3 += ds3 * sx;
+    }
+
+    (
+        hsum256_ps(acc0) - 8.0 * c0,
+        hsum256_ps(acc1) - 8.0 * c1,
+        hsum256_ps(acc2) - 8.0 * c2,
+        hsum256_ps(acc3) - 8.0 * c3,
+    )
+}
+
+/// 4-row tiled `Q8_0 × Q8_0` dot (4× fewer activation loads, better ILP).
+#[inline]
+pub fn dot_4rows_q8_0_q8_0(
+    w0: &[crate::quant::Q8_0Block],
+    w1: &[crate::quant::Q8_0Block],
+    w2: &[crate::quant::Q8_0Block],
+    w3: &[crate::quant::Q8_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+) -> (f32, f32, f32, f32) {
+    assert_eq!(w0.len(), x_blocks.len());
+    assert_eq!(w1.len(), x_blocks.len());
+    assert_eq!(w2.len(), x_blocks.len());
+    assert_eq!(w3.len(), x_blocks.len());
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        return unsafe { dot_4rows_q8_0_q8_0_avx2(w0, w1, w2, w3, x_blocks) };
+    }
+    (
+        dot_row_q8_0_q8_0_scalar(w0, x_blocks),
+        dot_row_q8_0_q8_0_scalar(w1, x_blocks),
+        dot_row_q8_0_q8_0_scalar(w2, x_blocks),
+        dot_row_q8_0_q8_0_scalar(w3, x_blocks),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_4rows_q8_0_q8_0_avx2(
+    w0: &[crate::quant::Q8_0Block],
+    w1: &[crate::quant::Q8_0Block],
+    w2: &[crate::quant::Q8_0Block],
+    w3: &[crate::quant::Q8_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+) -> (f32, f32, f32, f32) {
+    use std::arch::x86_64::*;
+
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+
+    for i in 0..x_blocks.len() {
+        let xb = &x_blocks[i];
+        let xs = xb.scale;
+        let vx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+
+        let b0 = &w0[i];
+        let vw0 = _mm256_loadu_si256(b0.q.as_ptr() as *const __m256i);
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw0, vw0), _mm256_sign_epi8(vx, vw0)), ones)), _mm256_set1_ps(b0.scale * xs), acc0);
+
+        let b1 = &w1[i];
+        let vw1 = _mm256_loadu_si256(b1.q.as_ptr() as *const __m256i);
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw1, vw1), _mm256_sign_epi8(vx, vw1)), ones)), _mm256_set1_ps(b1.scale * xs), acc1);
+
+        let b2 = &w2[i];
+        let vw2 = _mm256_loadu_si256(b2.q.as_ptr() as *const __m256i);
+        acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw2, vw2), _mm256_sign_epi8(vx, vw2)), ones)), _mm256_set1_ps(b2.scale * xs), acc2);
+
+        let b3 = &w3[i];
+        let vw3 = _mm256_loadu_si256(b3.q.as_ptr() as *const __m256i);
+        acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw3, vw3), _mm256_sign_epi8(vx, vw3)), ones)), _mm256_set1_ps(b3.scale * xs), acc3);
+    }
+
+    (hsum256_ps(acc0), hsum256_ps(acc1), hsum256_ps(acc2), hsum256_ps(acc3))
+}
+
+/// 2-row tiled `Q4_K × Q8_0` dot using precomputed `x_sums` (eliminates `maddubs(1, x)` per block).
+#[inline]
+pub fn dot_2rows_q4_k_q8_0(
+    w0: &[crate::quant::Q4KBlock],
+    w1: &[crate::quant::Q4KBlock],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32) {
+    assert_eq!(w0.len() * 8, x_blocks.len());
+    assert_eq!(w1.len() * 8, x_blocks.len());
+    assert_eq!(x_blocks.len(), x_sums.len());
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        return unsafe { dot_2rows_q4_k_q8_0_avx2(w0, w1, x_blocks, x_sums) };
+    }
+    (
+        dot_row_q4_k_q8_0_scalar(w0, x_blocks),
+        dot_row_q4_k_q8_0_scalar(w1, x_blocks),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_2rows_q4_k_q8_0_avx2(
+    w0: &[crate::quant::Q4KBlock],
+    w1: &[crate::quant::Q4KBlock],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mask = _mm256_set1_epi8(0x0F);
+    let ones_i16 = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut c0 = 0.0f32;
+    let mut c1 = 0.0f32;
+
+    for sb_idx in 0..w0.len() {
+        let wb0 = &w0[sb_idx];
+        let wb1 = &w1[sb_idx];
+        let xb_slice = &x_blocks[sb_idx * 8..(sb_idx + 1) * 8];
+        let xs_slice = &x_sums[sb_idx * 8..(sb_idx + 1) * 8];
+        let mut is = 0usize;
+        for j in 0..4 {
+            let (sc1_0, m1_0) = get_scale_min_k4(is, &wb0.scales);
+            let (sc2_0, m2_0) = get_scale_min_k4(is + 1, &wb0.scales);
+            let (sc1_1, m1_1) = get_scale_min_k4(is, &wb1.scales);
+            let (sc2_1, m2_1) = get_scale_min_k4(is + 1, &wb1.scales);
+
+            let xb0 = &xb_slice[j * 2];
+            let xb1 = &xb_slice[j * 2 + 1];
+            let vx0 = _mm256_loadu_si256(xb0.q.as_ptr() as *const __m256i);
+            let vx1 = _mm256_loadu_si256(xb1.q.as_ptr() as *const __m256i);
+            let sx0 = xs_slice[j * 2] as f32 * xb0.scale;
+            let sx1 = xs_slice[j * 2 + 1] as f32 * xb1.scale;
+
+            let qv0 = _mm256_loadu_si256(wb0.qs.as_ptr().add(j * 32) as *const __m256i);
+            let p0_lo = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qv0, mask), vx0), ones_i16);
+            let p0_hi = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qv0, 4), mask), vx1), ones_i16);
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0_lo), _mm256_set1_ps(wb0.d * sc1_0 as f32 * xb0.scale), acc0);
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0_hi), _mm256_set1_ps(wb0.d * sc2_0 as f32 * xb1.scale), acc0);
+            c0 += wb0.dmin * (m1_0 as f32 * sx0 + m2_0 as f32 * sx1);
+
+            let qv1 = _mm256_loadu_si256(wb1.qs.as_ptr().add(j * 32) as *const __m256i);
+            let p1_lo = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qv1, mask), vx0), ones_i16);
+            let p1_hi = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qv1, 4), mask), vx1), ones_i16);
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1_lo), _mm256_set1_ps(wb1.d * sc1_1 as f32 * xb0.scale), acc1);
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1_hi), _mm256_set1_ps(wb1.d * sc2_1 as f32 * xb1.scale), acc1);
+            c1 += wb1.dmin * (m1_1 as f32 * sx0 + m2_1 as f32 * sx1);
+
+            is += 2;
+        }
+    }
+
+    (hsum256_ps(acc0) - c0, hsum256_ps(acc1) - c1)
+}
+
+/// 2-row tiled `Q6_K × Q8_0` dot (keeps `x` in registers, fast lane broadcast).
+#[inline]
+pub fn dot_2rows_q6_k_q8_0(
+    w0: &[crate::quant::Q6KBlock],
+    w1: &[crate::quant::Q6KBlock],
+    x_blocks: &[crate::quant::Q8_0Block],
+) -> (f32, f32) {
+    assert_eq!(w0.len() * 8, x_blocks.len());
+    assert_eq!(w1.len() * 8, x_blocks.len());
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        return unsafe { dot_2rows_q6_k_q8_0_avx2(w0, w1, x_blocks) };
+    }
+    (
+        dot_row_q6_k_q8_0_scalar(w0, x_blocks),
+        dot_row_q6_k_q8_0_scalar(w1, x_blocks),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_2rows_q6_k_q8_0_avx2(
+    w0: &[crate::quant::Q6KBlock],
+    w1: &[crate::quant::Q6KBlock],
+    x_blocks: &[crate::quant::Q8_0Block],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mask_lo = _mm256_set1_epi8(0x0F);
+    let mask_hi = _mm256_set1_epi8(0x03);
+    let bias = _mm256_set1_epi8(32);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+
+    for sb_idx in 0..w0.len() {
+        let wb0 = &w0[sb_idx];
+        let wb1 = &w1[sb_idx];
+        let xb_slice = &x_blocks[sb_idx * 8..(sb_idx + 1) * 8];
+        for half in 0..2 {
+            let base_xb = half * 4;
+            let ql0_a = _mm256_loadu_si256(wb0.ql.as_ptr().add(half * 64) as *const __m256i);
+            let ql0_b = _mm256_loadu_si256(wb0.ql.as_ptr().add(half * 64 + 32) as *const __m256i);
+            let qh0 = _mm256_loadu_si256(wb0.qh.as_ptr().add(half * 32) as *const __m256i);
+
+            let ql1_a = _mm256_loadu_si256(wb1.ql.as_ptr().add(half * 64) as *const __m256i);
+            let ql1_b = _mm256_loadu_si256(wb1.ql.as_ptr().add(half * 64 + 32) as *const __m256i);
+            let qh1 = _mm256_loadu_si256(wb1.qh.as_ptr().add(half * 32) as *const __m256i);
+
+            let sc0 = &wb0.scales[half * 8..(half + 1) * 8];
+            let sc1 = &wb1.scales[half * 8..(half + 1) * 8];
+
+            let qs0 = [
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(ql0_a, mask_lo), _mm256_slli_epi16(_mm256_and_si256(qh0, mask_hi), 4)), bias),
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(ql0_b, mask_lo), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 2), mask_hi), 4)), bias),
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0_a, 4), mask_lo), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 4), mask_hi), 4)), bias),
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0_b, 4), mask_lo), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 6), mask_hi), 4)), bias),
+            ];
+            let qs1 = [
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(ql1_a, mask_lo), _mm256_slli_epi16(_mm256_and_si256(qh1, mask_hi), 4)), bias),
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(ql1_b, mask_lo), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh1, 2), mask_hi), 4)), bias),
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1_a, 4), mask_lo), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh1, 4), mask_hi), 4)), bias),
+                _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1_b, 4), mask_lo), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh1, 6), mask_hi), 4)), bias),
+            ];
+
+            for k in 0..4 {
+                let xb = &xb_slice[base_xb + k];
+                let vx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+                let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(qs0[k], qs0[k]), _mm256_sign_epi8(vx, qs0[k])), ones);
+                let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(qs1[k], qs1[k]), _mm256_sign_epi8(vx, qs1[k])), ones);
+                let s0a = wb0.d * (sc0[k * 2] as f32) * xb.scale;
+                let s0b = wb0.d * (sc0[k * 2 + 1] as f32) * xb.scale;
+                let s1a = wb1.d * (sc1[k * 2] as f32) * xb.scale;
+                let s1b = wb1.d * (sc1[k * 2 + 1] as f32) * xb.scale;
+                acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_setr_m128(_mm_set1_ps(s0a), _mm_set1_ps(s0b)), acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_setr_m128(_mm_set1_ps(s1a), _mm_set1_ps(s1b)), acc1);
+            }
+        }
+    }
+
+    (hsum256_ps(acc0), hsum256_ps(acc1))
 }

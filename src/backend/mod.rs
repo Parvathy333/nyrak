@@ -3,11 +3,24 @@ pub mod pool;
 pub mod simd;
 
 use crate::error::Result;
-use crate::quant::{Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Matrix};
+use crate::quant::{Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Block, Q8_0Matrix};
+
+/// Pre-quantized activation vector (`Q8_0` blocks + precomputed `i32` block sums),
+/// reused across parallel projections (`wq/wk/wv` and `w_gate/w_up`) to avoid re-quantizing.
+#[derive(Debug, Clone, Default)]
+pub struct PreQuantQ8 {
+    pub blocks: Vec<Q8_0Block>,
+    pub sums: Vec<i32>,
+}
 
 /// Hardware/kernel abstraction separating model architectures from execution kernels.
 pub trait Backend {
     fn name(&self) -> &'static str;
+
+    /// Quantizes `x` into reusable `PreQuantQ8` blocks + block sums.
+    fn quantize_q8(&self, x: &[f32], out: &mut PreQuantQ8) -> Result<()> {
+        crate::quant::quantize_f32_to_q8_0_with_sums(x, &mut out.blocks, &mut out.sums)
+    }
 
     /// Matrix-vector multiply: `y[m] = sum_k W[m, k] * x[k]`.
     fn matvec(&self, w: &[f32], rows: usize, cols: usize, x: &[f32], y: &mut [f32]) -> Result<()>;
@@ -15,14 +28,38 @@ pub trait Backend {
     /// Quantized matrix-vector multiply: `y = W_q8 * x`.
     fn matvec_q8_0(&self, w: &Q8_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()>;
 
+    /// Quantized matrix-vector multiply using pre-quantized activations.
+    fn matvec_q8_0_preq(&self, w: &Q8_0Matrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        let _ = (w, x_q8, y);
+        Err(crate::error::NyrakError::Unsupported("matvec_q8_0_preq not implemented"))
+    }
+
     /// Quantized matrix-vector multiply: `y = W_q4 * x`.
     fn matvec_q4_0(&self, w: &Q4_0Matrix, x: &[f32], y: &mut [f32]) -> Result<()>;
+
+    /// Quantized matrix-vector multiply using pre-quantized activations (unsigned AVX2 path).
+    fn matvec_q4_0_preq(&self, w: &Q4_0Matrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        let _ = (w, x_q8, y);
+        Err(crate::error::NyrakError::Unsupported("matvec_q4_0_preq not implemented"))
+    }
 
     /// Quantized matrix-vector multiply: `y = W_q4_k * x`.
     fn matvec_q4_k(&self, w: &Q4KMatrix, x: &[f32], y: &mut [f32]) -> Result<()>;
 
+    /// Quantized matrix-vector multiply using pre-quantized activations.
+    fn matvec_q4_k_preq(&self, w: &Q4KMatrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        let _ = (w, x_q8, y);
+        Err(crate::error::NyrakError::Unsupported("matvec_q4_k_preq not implemented"))
+    }
+
     /// Quantized matrix-vector multiply: `y = W_q6_k * x`.
     fn matvec_q6_k(&self, w: &Q6KMatrix, x: &[f32], y: &mut [f32]) -> Result<()>;
+
+    /// Quantized matrix-vector multiply using pre-quantized activations.
+    fn matvec_q6_k_preq(&self, w: &Q6KMatrix, x_q8: &PreQuantQ8, y: &mut [f32]) -> Result<()> {
+        let _ = (w, x_q8, y);
+        Err(crate::error::NyrakError::Unsupported("matvec_q6_k_preq not implemented"))
+    }
 
     /// Matrix-matrix multiply: `c[m, n] = sum_k a[m, k] * b[k, n]`.
     fn matmul(

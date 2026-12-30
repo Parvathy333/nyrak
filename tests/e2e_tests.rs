@@ -44,6 +44,7 @@ fn sampler_greedy_and_seeded_determinism() {
         top_k: 3,
         top_p: 0.95,
         seed: 12345,
+        ..Default::default()
     };
     let mut s1 = Sampler::new(cfg);
     let mut s2 = Sampler::new(cfg);

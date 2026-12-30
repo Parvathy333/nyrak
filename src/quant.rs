@@ -1,6 +1,8 @@
 use crate::backend::simd::{
-    dot_2rows_q4_0_q8_0, dot_2rows_q8_0_q8_0, dot_q4_0_f32_fast, dot_q8_0_f32_fast,
-    dot_row_q4_0_q8_0, dot_row_q4_k_q8_0, dot_row_q6_k_q8_0, dot_row_q8_0_q8_0,
+    dot_2rows_q4_0_q8_0, dot_2rows_q4_0_q8_0_unsigned, dot_2rows_q4_k_q8_0, dot_2rows_q6_k_q8_0,
+    dot_2rows_q8_0_q8_0, dot_4rows_q4_0_q8_0_unsigned, dot_4rows_q8_0_q8_0, dot_q4_0_f32_fast,
+    dot_q8_0_f32_fast, dot_row_q4_0_q8_0, dot_row_q4_0_q8_0_unsigned, dot_row_q4_k_q8_0,
+    dot_row_q6_k_q8_0, dot_row_q8_0_q8_0, quantize_q8_0_with_sums_fast,
 };
 use crate::error::{NyrakError, Result};
 
@@ -28,10 +30,28 @@ pub fn quantize_f32_to_q8_0(x: &[f32], out: &mut Vec<Q8_0Block>) -> Result<()> {
     let nb = x.len() / Q8_0_BLOCK_SIZE;
     out.clear();
     out.reserve(nb);
-    for chunk in x.chunks_exact(Q8_0_BLOCK_SIZE) {
-        let arr: &[f32; Q8_0_BLOCK_SIZE] = chunk.try_into().expect("chunk size is 32");
-        out.push(Q8_0Block::from_f32(arr));
+    let mut sums = Vec::with_capacity(nb);
+    quantize_q8_0_with_sums_fast(x, out, &mut sums);
+    Ok(())
+}
+
+/// Quantizes FP32 activations into `Q8_0Block`s and precomputes per-block `i32` sums in one AVX2 pass.
+#[inline]
+pub fn quantize_f32_to_q8_0_with_sums(
+    x: &[f32],
+    out: &mut Vec<Q8_0Block>,
+    sums: &mut Vec<i32>,
+) -> Result<()> {
+    if x.is_empty() || x.len() % Q8_0_BLOCK_SIZE != 0 {
+        return Err(NyrakError::InvalidData {
+            context: "quantize_f32_to_q8_0_with_sums",
+            message: format!(
+                "activation len ({}) must be a positive multiple of {Q8_0_BLOCK_SIZE}",
+                x.len()
+            ),
+        });
     }
+    quantize_q8_0_with_sums_fast(x, out, sums);
     Ok(())
 }
 
@@ -192,6 +212,51 @@ impl Q4_0Matrix {
 
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * (4 + Q4_0_BLOCK_SIZE / 2)
+    }
+}
+
+/// Computes `y = W * x` using unsigned `Q4_0 × Q8_0` 4-row tiled AVX2 integer dot products.
+pub fn matvec_q4_0_range_fast(
+    w: &Q4_0Matrix,
+    x_q8: &[Q8_0Block],
+    x_sums: &[i32],
+    row_start: usize,
+    y_out: &mut [f32],
+) {
+    let bpr = w.blocks_per_row();
+    let mut r = 0usize;
+    let count = y_out.len();
+    while r + 4 <= count {
+        let s0 = (row_start + r) * bpr;
+        let (v0, v1, v2, v3) = dot_4rows_q4_0_q8_0_unsigned(
+            &w.blocks[s0..s0 + bpr],
+            &w.blocks[s0 + bpr..s0 + 2 * bpr],
+            &w.blocks[s0 + 2 * bpr..s0 + 3 * bpr],
+            &w.blocks[s0 + 3 * bpr..s0 + 4 * bpr],
+            x_q8,
+            x_sums,
+        );
+        y_out[r] = v0;
+        y_out[r + 1] = v1;
+        y_out[r + 2] = v2;
+        y_out[r + 3] = v3;
+        r += 4;
+    }
+    if r + 2 <= count {
+        let s0 = (row_start + r) * bpr;
+        let (v0, v1) = dot_2rows_q4_0_q8_0_unsigned(
+            &w.blocks[s0..s0 + bpr],
+            &w.blocks[s0 + bpr..s0 + 2 * bpr],
+            x_q8,
+            x_sums,
+        );
+        y_out[r] = v0;
+        y_out[r + 1] = v1;
+        r += 2;
+    }
+    if r < count {
+        let s0 = (row_start + r) * bpr;
+        y_out[r] = dot_row_q4_0_q8_0_unsigned(&w.blocks[s0..s0 + bpr], x_q8, x_sums);
     }
 }
 
@@ -387,17 +452,31 @@ impl Q8_0Matrix {
     }
 }
 
-/// Computes `y = W * x` using `Q8_0`-quantized activations + 2-row tiled AVX2 integer dot products.
+/// Computes `y = W * x` using `Q8_0`-quantized activations + 4-row tiled AVX2 integer dot products.
 pub fn matvec_q8_0_range(w: &Q8_0Matrix, x_q8: &[Q8_0Block], row_start: usize, y_out: &mut [f32]) {
     let bpr = w.blocks_per_row();
     let mut r = 0usize;
     let count = y_out.len();
-    while r + 2 <= count {
+    while r + 4 <= count {
         let s0 = (row_start + r) * bpr;
-        let s1 = s0 + bpr;
+        let (v0, v1, v2, v3) = dot_4rows_q8_0_q8_0(
+            &w.blocks[s0..s0 + bpr],
+            &w.blocks[s0 + bpr..s0 + 2 * bpr],
+            &w.blocks[s0 + 2 * bpr..s0 + 3 * bpr],
+            &w.blocks[s0 + 3 * bpr..s0 + 4 * bpr],
+            x_q8,
+        );
+        y_out[r] = v0;
+        y_out[r + 1] = v1;
+        y_out[r + 2] = v2;
+        y_out[r + 3] = v3;
+        r += 4;
+    }
+    if r + 2 <= count {
+        let s0 = (row_start + r) * bpr;
         let (v0, v1) = dot_2rows_q8_0_q8_0(
             &w.blocks[s0..s0 + bpr],
-            &w.blocks[s1..s1 + bpr],
+            &w.blocks[s0 + bpr..s0 + 2 * bpr],
             x_q8,
         );
         y_out[r] = v0;
@@ -547,6 +626,35 @@ impl Q4KMatrix {
     }
 }
 
+/// Computes `y = W * x` using 2-row tiled `Q4_K × Q8_0` with precomputed `x_sums`.
+pub fn matvec_q4_k_range_fast(
+    w: &Q4KMatrix,
+    x_q8: &[Q8_0Block],
+    x_sums: &[i32],
+    row_start: usize,
+    y_out: &mut [f32],
+) {
+    let bpr = w.blocks_per_row();
+    let mut r = 0usize;
+    let count = y_out.len();
+    while r + 2 <= count {
+        let s0 = (row_start + r) * bpr;
+        let (v0, v1) = dot_2rows_q4_k_q8_0(
+            &w.blocks[s0..s0 + bpr],
+            &w.blocks[s0 + bpr..s0 + 2 * bpr],
+            x_q8,
+            x_sums,
+        );
+        y_out[r] = v0;
+        y_out[r + 1] = v1;
+        r += 2;
+    }
+    if r < count {
+        let s0 = (row_start + r) * bpr;
+        y_out[r] = dot_row_q4_k_q8_0(&w.blocks[s0..s0 + bpr], x_q8);
+    }
+}
+
 pub fn matvec_q4_k_range(w: &Q4KMatrix, x_q8: &[Q8_0Block], row_start: usize, y_out: &mut [f32]) {
     let bpr = w.blocks_per_row();
     for (r, out_val) in y_out.iter_mut().enumerate() {
@@ -678,9 +786,22 @@ impl Q6KMatrix {
 
 pub fn matvec_q6_k_range(w: &Q6KMatrix, x_q8: &[Q8_0Block], row_start: usize, y_out: &mut [f32]) {
     let bpr = w.blocks_per_row();
-    for (r, out_val) in y_out.iter_mut().enumerate() {
-        let start = (row_start + r) * bpr;
-        *out_val = dot_row_q6_k_q8_0(&w.blocks[start..start + bpr], x_q8);
+    let mut r = 0usize;
+    let count = y_out.len();
+    while r + 2 <= count {
+        let s0 = (row_start + r) * bpr;
+        let (v0, v1) = dot_2rows_q6_k_q8_0(
+            &w.blocks[s0..s0 + bpr],
+            &w.blocks[s0 + bpr..s0 + 2 * bpr],
+            x_q8,
+        );
+        y_out[r] = v0;
+        y_out[r + 1] = v1;
+        r += 2;
+    }
+    if r < count {
+        let s0 = (row_start + r) * bpr;
+        y_out[r] = dot_row_q6_k_q8_0(&w.blocks[s0..s0 + bpr], x_q8);
     }
 }
 

@@ -259,6 +259,30 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
                     std::process::exit(1);
                 }
             }
+            "--min-p" => {
+                if let Some(v) = args.get(i + 1) {
+                    sampler_cfg.min_p = v.parse().unwrap_or_else(|_| {
+                        eprintln!("invalid --min-p: {v}");
+                        std::process::exit(1);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("missing value for --min-p");
+                    std::process::exit(1);
+                }
+            }
+            "--repeat-penalty" => {
+                if let Some(v) = args.get(i + 1) {
+                    sampler_cfg.repeat_penalty = v.parse().unwrap_or_else(|_| {
+                        eprintln!("invalid --repeat-penalty: {v}");
+                        std::process::exit(1);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("missing value for --repeat-penalty");
+                    std::process::exit(1);
+                }
+            }
             "--seed" => {
                 if let Some(v) = args.get(i + 1) {
                     sampler_cfg.seed = v.parse().unwrap_or_else(|_| {
@@ -527,23 +551,28 @@ fn run_generate(args: &[String]) {
         Ok((_, stats)) => {
             if opts.as_json {
                 println!(
-                    "{{\"architecture\":\"{}\",\"prompt\":\"{}\",\"output\":\"{}\",\"weight_bytes\":{weights_bytes},\"prompt_tokens\":{},\"generated_tokens\":{},\"elapsed_secs\":{:.6},\"tokens_per_sec\":{:.4}}}",
+                    "{{\"architecture\":\"{}\",\"prompt\":\"{}\",\"output\":\"{}\",\"weight_bytes\":{weights_bytes},\"prompt_tokens\":{},\"generated_tokens\":{},\"prefill_secs\":{:.6},\"decode_secs\":{:.6},\"elapsed_secs\":{:.6},\"pp_tokens_per_sec\":{:.4},\"tg_tokens_per_sec\":{:.4},\"tokens_per_sec\":{:.4}}}",
                     escape_json(model.arch_name()),
                     escape_json(&opts.prompt),
                     escape_json(&collected),
                     stats.prompt_tokens,
                     stats.generated_tokens,
+                    stats.prefill_secs,
+                    stats.decode_secs,
                     stats.elapsed_secs,
+                    stats.prefill_tokens_per_sec(),
+                    stats.decode_tokens_per_sec(),
                     stats.tokens_per_sec()
                 );
             } else {
                 println!(
-                    "\n\n[arch: {} | weights: {weights_mb:.2} MiB | prompt: {} tok | generated: {} tok | {:.2}s | {:.2} tok/s]",
+                    "\n\n[arch: {} | weights: {weights_mb:.2} MiB | prompt: {} tok ({:.1} pp t/s) | gen: {} tok ({:.2} tg t/s) | total: {:.2}s]",
                     model.arch_name(),
                     stats.prompt_tokens,
+                    stats.prefill_tokens_per_sec(),
                     stats.generated_tokens,
-                    stats.elapsed_secs,
-                    stats.tokens_per_sec()
+                    stats.decode_tokens_per_sec(),
+                    stats.elapsed_secs
                 );
             }
         }

@@ -2,6 +2,7 @@
 
 pub mod adapt;
 pub mod backend;
+pub mod chat;
 pub mod deepseek;
 pub mod doctor;
 pub mod error;
@@ -20,7 +21,8 @@ pub mod tokenizer;
 
 pub use adapt::{AdaptationPlan, HostProfile};
 
-pub use backend::{cpu::CpuBackend, pool::SpinPool, pool::ThreadPool, simd, Backend};
+pub use backend::{cpu::CpuBackend, pool::SpinPool, pool::ThreadPool, simd, Backend, PreQuantQ8};
+pub use chat::{ChatMessage, ChatRole, ChatTemplate};
 pub use deepseek::{
     DeepSeek2Dims, DeepSeek2LayerWeights, DeepSeek2Model, DeepSeek2Weights, DeepSeekFfn,
     DeepSeekQueryProj,
