@@ -24,6 +24,7 @@
     --err-bg: #332221;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --maxw: 1280px;
   }
 
   * { box-sizing: border-box; }
@@ -33,10 +34,13 @@
     background: var(--bg);
     color: var(--ink);
     font-family: var(--sans);
-    font-size: 15.5px;
-    line-height: 1.6;
+    font-size: 15px;
+    line-height: 1.55;
     min-height: 100vh;
     -webkit-font-smoothing: antialiased;
+  }
+  body.intro-open {
+    overflow: hidden;
   }
 
   button, select, input, textarea {
@@ -69,13 +73,13 @@
     .intro-screen.dismissed { transform: none; }
   }
   .intro-inner {
-    max-width: 620px;
+    max-width: 600px;
     width: 100%;
     text-align: center;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 18px;
+    gap: 16px;
   }
   .intro-rule {
     width: 44px;
@@ -94,17 +98,17 @@
   }
   .intro-desc {
     margin: 0;
-    font-size: clamp(17px, 2.4vw, 20px);
+    font-size: clamp(16.5px, 2.2vw, 19px);
     color: var(--muted);
-    max-width: 480px;
+    max-width: 460px;
     line-height: 1.55;
   }
   .intro-facts {
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 10px 22px;
-    margin: 8px 0 6px;
+    gap: 8px 18px;
+    margin: 6px 0 4px;
     font-size: 14px;
     color: var(--faint);
     font-variant-numeric: tabular-nums;
@@ -130,15 +134,18 @@
     transform: translateY(-1px);
   }
   .intro-hint {
-    margin-top: 6px;
+    margin-top: 4px;
     font-size: 13px;
     color: var(--faint);
   }
 
   /* ── App Shell ── */
   .app-shell {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
     opacity: 0;
-    transform: translateY(18px);
+    transform: translateY(16px);
     transition: opacity 0.45s ease 0.15s, transform 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.1s;
   }
   .app-shell.visible {
@@ -146,36 +153,50 @@
     transform: translateY(0);
   }
 
-  /* Header */
+  /* Sticky Header — aligned flush with workspace grid */
   .topbar {
-    background: var(--surface);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(36, 34, 30, 0.96);
+    backdrop-filter: blur(8px);
     border-bottom: 1px solid var(--border);
-    padding: 14px 28px;
+  }
+  .topbar-inner {
+    max-width: var(--maxw);
+    margin: 0 auto;
+    padding: 12px 24px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    gap: 12px;
   }
   .brand {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 12px;
     flex-wrap: wrap;
+    min-width: 0;
   }
   .brand-home {
     background: transparent;
     border: none;
     padding: 0;
     cursor: pointer;
-    font-size: 21px;
+    font-size: 20px;
     font-weight: 700;
     letter-spacing: -0.02em;
     color: var(--ink);
   }
   .brand-home:hover { color: var(--accent); }
+  .brand-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border-strong);
+  }
   .brand-sub {
-    font-size: 14px;
+    font-size: 13.5px;
     color: var(--muted);
   }
   .simd-note {
@@ -191,21 +212,21 @@
   }
   .top-controls {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
   }
   .profile-label {
     font-size: 13.5px;
     color: var(--muted);
+    white-space: nowrap;
   }
 
   select, input[type="number"], textarea {
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
     border-radius: 7px;
-    padding: 8px 11px;
-    font-size: 14.5px;
+    padding: 7px 10px;
+    font-size: 14px;
     color: var(--ink);
     outline: none;
   }
@@ -218,40 +239,29 @@
     box-shadow: 0 0 0 2px rgba(201, 98, 59, 0.22);
   }
 
-  /* Layout */
+  /* Main Balanced Two-Column Grid */
   .layout {
-    max-width: 1320px;
+    width: 100%;
+    max-width: var(--maxw);
     margin: 0 auto;
-    padding: 26px 28px 40px;
+    padding: 20px 24px 20px;
     display: grid;
-    grid-template-columns: 340px minmax(0, 1fr);
-    gap: 24px;
-    align-items: start;
+    grid-template-columns: 320px minmax(0, 1fr);
+    gap: 18px;
+    align-items: stretch;
+    flex: 1;
   }
-  @media (max-width: 960px) {
-    .layout {
-      grid-template-columns: minmax(0, 1fr);
-      padding: 18px 16px 32px;
-    }
-    .topbar { padding: 12px 16px; }
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
   }
-  @media (max-width: 560px) {
-    .layout { padding: 14px 12px 28px; gap: 16px; }
-    .card { padding: 16px 16px; }
-    .output-box { padding: 14px 15px; font-size: 16px; }
-    .control-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
-    .doc-table { font-size: 13.5px; }
-    .doc-table td { padding: 8px 4px; }
-    .kv-row { flex-wrap: wrap; gap: 4px 10px; }
-    .kv-v { text-align: left; }
-  }
-
-  .stack { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 11px;
-    padding: 20px 22px;
+    border-radius: 10px;
+    padding: 16px 18px;
     min-width: 0;
   }
   .card-head {
@@ -263,18 +273,30 @@
   }
   .card-title {
     margin: 0;
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 600;
     color: var(--ink);
+  }
+  .workspace-card {
+    display: flex;
+    flex-direction: column;
+    padding: 16px 22px 20px;
+    min-width: 0;
+  }
+  .tab-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
   }
 
   /* Tags */
   .tag {
     display: inline-block;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
-    padding: 3px 10px;
-    border-radius: 6px;
+    padding: 2px 9px;
+    border-radius: 5px;
     background: var(--surface-2);
     color: var(--muted);
     white-space: nowrap;
@@ -283,78 +305,13 @@
   .tag.warn { background: var(--warn-bg); color: var(--warn); }
   .tag.err { background: var(--err-bg); color: var(--err); }
 
-  /* System fit card */
-  .tier-row {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 8px;
-  }
-  .ram-main {
-    font-size: 16.5px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
-  .thread-note {
-    font-size: 13px;
-    color: var(--faint);
-    white-space: nowrap;
-  }
-  .bar-track {
-    width: 100%;
-    height: 7px;
-    background: var(--surface-2);
-    border-radius: 999px;
-    overflow: hidden;
-    margin: 6px 0 14px;
-  }
-  .bar-fill {
-    height: 100%;
-    background: var(--accent);
-    border-radius: 999px;
-    transition: width 0.25s ease;
-  }
-  .kv-list {
+  /* Model picker */
+  .model-list {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    font-size: 13.5px;
+    min-width: 0;
   }
-  .kv-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 10px;
-    padding-bottom: 7px;
-    border-bottom: 1px solid var(--border);
-  }
-  .kv-row:last-child { border-bottom: none; padding-bottom: 0; }
-  .kv-k { color: var(--muted); white-space: nowrap; }
-  .kv-v {
-    font-family: var(--mono);
-    font-size: 12.5px;
-    font-weight: 500;
-    color: var(--ink);
-    text-align: right;
-  }
-  .rationale {
-    font-size: 13.5px;
-    color: var(--muted);
-    margin: 12px 0 0;
-    line-height: 1.5;
-  }
-  .sim-note {
-    margin-top: 12px;
-    padding: 9px 12px;
-    background: var(--warn-bg);
-    color: var(--warn);
-    border: 1px solid rgba(212, 163, 89, 0.25);
-    border-radius: 7px;
-    font-size: 13px;
-  }
-
-  /* Model picker */
   .model-item {
     width: 100%;
     text-align: left;
@@ -362,10 +319,10 @@
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 12px 13px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 3px;
     transition: border-color 0.14s, background 0.14s;
   }
   .model-item:hover { border-color: var(--border-strong); }
@@ -381,27 +338,137 @@
   }
   .model-name {
     font-family: var(--mono);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--ink);
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .model-meta {
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--faint);
   }
+
+  /* System fit card */
+  .ram-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .ram-used {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .ram-free {
+    font-size: 13px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .ram-sub {
+    font-size: 12px;
+    color: var(--faint);
+    margin: 2px 0 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar-track {
+    width: 100%;
+    height: 6px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 12px;
+  }
+  .bar-fill {
+    height: 100%;
+    background: var(--accent);
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .kv-list {
+    display: flex;
+    flex-direction: column;
+    font-size: 13px;
+  }
+  .kv-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    gap: 10px;
+    padding: 6px 0;
+    border-top: 1px solid var(--border);
+  }
+  .kv-k {
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .kv-v {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink);
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+  .rationale {
+    font-size: 12.5px;
+    color: var(--faint);
+    margin: 10px 0 0;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    line-height: 1.45;
+  }
+  .sim-note {
+    margin-top: 10px;
+    padding: 8px 10px;
+    background: var(--warn-bg);
+    color: var(--warn);
+    border: 1px solid rgba(212, 163, 89, 0.25);
+    border-radius: 7px;
+    font-size: 12.5px;
+    line-height: 1.4;
+  }
+
+  /* Speed check card */
+  .speed-card {
+    margin-top: auto;
+  }
+  .tune-row {
+    display: grid;
+    grid-template-columns: 34px 1fr 78px;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-top: 7px;
+  }
+  .tune-track {
+    height: 6px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .tune-fill {
+    height: 100%;
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
+  .tune-best .tune-fill { background: var(--ok); }
+  .tune-best { color: var(--ok); font-weight: 600; }
 
   /* Buttons */
   .btn {
     cursor: pointer;
     border-radius: 7px;
-    padding: 9px 16px;
+    padding: 8px 15px;
     border: 1px solid var(--border-strong);
     background: var(--surface-2);
     color: var(--ink);
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 500;
     transition: background 0.14s, border-color 0.14s;
     white-space: nowrap;
@@ -416,29 +483,29 @@
     border-color: var(--accent);
     color: #fffdf9;
     font-weight: 600;
-    padding: 9px 22px;
+    padding: 8px 22px;
   }
   .btn.primary:hover:not(:disabled) {
     background: var(--accent-hover);
     border-color: var(--accent-hover);
   }
-  .btn.sm { padding: 5px 12px; font-size: 13px; }
+  .btn.sm { padding: 4px 11px; font-size: 12.5px; }
 
   /* Tabs */
   .tabs {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px 24px;
+    gap: 4px 26px;
     border-bottom: 1px solid var(--border);
-    margin-bottom: 18px;
+    margin-bottom: 16px;
   }
   .tab {
     cursor: pointer;
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    padding: 4px 0 11px;
-    font-size: 15.5px;
+    padding: 2px 2px 10px;
+    font-size: 15px;
     font-weight: 500;
     color: var(--muted);
     white-space: nowrap;
@@ -451,52 +518,106 @@
   }
   .hidden { display: none !important; }
 
-  /* Output area */
-  .meta-line {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px 20px;
-    font-size: 14px;
-    color: var(--muted);
+  /* Aligned Stat Strip */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
     margin-bottom: 14px;
+  }
+  .stats-grid.three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .stat-cell {
+    background: var(--bg);
+    padding: 9px 12px;
+    min-width: 0;
+  }
+  .stat-label {
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--faint);
+    margin-bottom: 2px;
+  }
+  .stat-val {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-variant-numeric: tabular-nums;
   }
-  .meta-line strong { color: var(--ink); font-weight: 600; }
 
+  /* Output Box — flex-centered when empty, crisp left-aligned pre-wrap when active */
   .output-box {
-    min-height: 270px;
+    flex: 1;
+    min-height: 210px;
     max-height: 460px;
     overflow-y: auto;
     background: var(--bg);
     border: 1px solid var(--border);
-    border-radius: 9px;
-    padding: 20px 22px;
-    font-size: 17px;
-    line-height: 1.7;
+    border-radius: 8px;
+    padding: 18px 20px;
+    font-size: 16.5px;
+    line-height: 1.65;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .output-box.is-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    white-space: normal;
   }
   .output-prompt {
     color: #e0916d;
     font-weight: 500;
   }
   .output-gen { color: var(--ink); }
-  .placeholder { color: var(--faint); font-size: 15px; }
+  .placeholder {
+    color: var(--faint);
+    font-size: 14.5px;
+    max-width: 420px;
+    line-height: 1.5;
+  }
 
   /* Composer */
   .composer {
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    margin-top: 16px;
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .composer-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .composer-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .shortcut-hint {
+    font-size: 12px;
+    color: var(--faint);
   }
   textarea {
     width: 100%;
-    min-height: 88px;
+    min-height: 76px;
     resize: vertical;
-    font-size: 16px;
-    line-height: 1.55;
-    padding: 12px 14px;
+    font-size: 15.5px;
+    line-height: 1.5;
+    padding: 11px 13px;
   }
   .controls-row {
     display: flex;
@@ -514,61 +635,44 @@
   .control-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     margin-left: auto;
   }
   .field {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
   }
   .field label {
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--muted);
     white-space: nowrap;
   }
   .field input[type="number"] {
     width: 78px;
     font-family: var(--mono);
-    font-size: 14px;
-    padding: 8px 10px;
-  }
-  .shortcut-hint {
-    font-size: 12.5px;
-    color: var(--faint);
-    margin-top: -4px;
+    font-size: 13.5px;
+    padding: 7px 9px;
   }
 
-  /* Autotune */
-  .tune-row {
+  /* Speculate top fields */
+  .spec-fields {
     display: grid;
-    grid-template-columns: 38px 1fr 82px;
-    align-items: center;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 86px 92px;
     gap: 10px;
-    font-family: var(--mono);
-    font-size: 12.5px;
-    margin-top: 8px;
+    margin-bottom: 14px;
   }
-  .tune-track {
-    height: 7px;
-    background: var(--surface-2);
-    border-radius: 999px;
-    overflow: hidden;
+  .spec-fields select,
+  .spec-fields input[type="number"] {
+    width: 100%;
   }
-  .tune-fill {
-    height: 100%;
-    background: var(--border-strong);
-    border-radius: 999px;
-  }
-  .tune-best .tune-fill { background: var(--ok); }
-  .tune-best { color: var(--ok); font-weight: 600; }
 
   /* Doctor table */
   .doc-table {
     width: 100%;
     border-collapse: collapse;
-    margin: 12px 0;
-    font-size: 14.5px;
+    margin: 8px 0 4px;
+    font-size: 14px;
   }
   .doc-table td {
     padding: 10px 6px;
@@ -584,13 +688,13 @@
   }
   .rec-list {
     margin: 12px 0 0;
-    padding-left: 20px;
+    padding-left: 18px;
     color: var(--muted);
-    font-size: 14.5px;
+    font-size: 14px;
   }
   .json-toggle {
     margin-top: 16px;
-    font-size: 14px;
+    font-size: 13.5px;
     color: var(--muted);
   }
   .json-toggle summary { cursor: pointer; }
@@ -598,7 +702,7 @@
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 14px;
+    padding: 12px 14px;
     font-family: var(--mono);
     font-size: 12.5px;
     color: var(--ink);
@@ -608,15 +712,45 @@
     margin: 10px 0 0;
   }
 
+  /* Footer */
   .footer-note {
+    max-width: var(--maxw);
+    width: 100%;
+    margin: 0 auto;
     text-align: center;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--faint);
-    padding: 0 20px 28px;
+    padding: 6px 24px 18px;
+  }
+
+  /* Responsive */
+  @media (max-width: 960px) {
+    .layout {
+      grid-template-columns: minmax(0, 1fr);
+      padding: 16px 16px 16px;
+    }
+    .topbar-inner { padding: 11px 16px; }
+    .speed-card { margin-top: 0; }
+    .output-box { max-height: 360px; }
+    .spec-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  }
+  @media (max-width: 600px) {
+    .layout { padding: 12px 12px 14px; gap: 12px; }
+    .card, .workspace-card { padding: 14px 15px; }
+    .topbar-inner { padding: 10px 12px; }
+    .brand-sep { display: none; }
+    .stats-grid, .stats-grid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .control-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+    .output-box { padding: 14px; font-size: 15.5px; }
+    .spec-fields { grid-template-columns: minmax(0, 1fr); }
+    .doc-table { font-size: 13.5px; }
+    .doc-table td { padding: 8px 4px; }
+    .kv-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .kv-v { text-align: left; }
   }
 </style>
 </head>
-<body>
+<body class="intro-open">
   <!-- Welcome Curtain — slides smoothly upward on tap/click -->
   <section class="intro-screen" id="introScreen" role="button" tabindex="0" aria-label="Open Nyrak workspace">
     <div class="intro-inner">
@@ -642,34 +776,49 @@
   <!-- Main Workspace -->
   <div class="app-shell" id="appShell">
     <header class="topbar">
-      <div class="brand">
-        <button class="brand-home" id="homeBtn" type="button" title="Back to welcome screen">Nyrak</button>
-        <span class="brand-sub">Offline model runner</span>
-        <span class="simd-note" id="simdBadge">checking CPU…</span>
-      </div>
-      <div class="top-controls">
-        <label class="profile-label" for="profileSelect">Hardware profile</label>
-        <select id="profileSelect">
-          <option value="live">This computer</option>
-          <option value="edge4">Edge · 4 GB · 2T (simulated)</option>
-          <option value="laptop8">Laptop · 8 GB · 4T (simulated)</option>
-          <option value="desktop32">Desktop · 32 GB · 12T (simulated)</option>
-          <option value="workstation128">Workstation · 128 GB · 32T (simulated)</option>
-        </select>
+      <div class="topbar-inner">
+        <div class="brand">
+          <button class="brand-home" id="homeBtn" type="button" title="Back to welcome screen">Nyrak</button>
+          <span class="brand-sep" aria-hidden="true"></span>
+          <span class="brand-sub">Offline model runner</span>
+          <span class="simd-note" id="simdBadge">checking CPU…</span>
+        </div>
+        <div class="top-controls">
+          <label class="profile-label" for="profileSelect">Hardware profile</label>
+          <select id="profileSelect">
+            <option value="live">This computer</option>
+            <option value="edge4">Edge · 4 GB · 2T (simulated)</option>
+            <option value="laptop8">Laptop · 8 GB · 4T (simulated)</option>
+            <option value="desktop32">Desktop · 32 GB · 12T (simulated)</option>
+            <option value="workstation128">Workstation · 128 GB · 32T (simulated)</option>
+          </select>
+        </div>
       </div>
     </header>
 
     <main class="layout">
-      <aside class="stack">
+      <!-- Left sidebar: ordered by workflow (1. Pick model, 2. System fit, 3. Speed check) -->
+      <aside class="sidebar">
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">Models folder</h2>
+            <button class="btn sm" id="refreshBtn" type="button">Refresh</button>
+          </div>
+          <div class="model-list" id="modelList">
+            <div class="placeholder" style="font-size:13.5px">Looking for .gguf files…</div>
+          </div>
+        </section>
+
         <section class="card">
           <div class="card-head">
             <h2 class="card-title">System fit</h2>
             <span class="tag" id="tierBadge">—</span>
           </div>
-          <div class="tier-row">
-            <span class="ram-main" id="ramSummary">—</span>
-            <span class="thread-note" id="threadSummary">—</span>
+          <div class="ram-row">
+            <span class="ram-used" id="ramUsed">—</span>
+            <span class="ram-free" id="ramFree">—</span>
           </div>
+          <div class="ram-sub" id="ramSub">—</div>
           <div class="bar-track"><div class="bar-fill" id="ramBar" style="width: 0%"></div></div>
           <div class="kv-list">
             <div class="kv-row"><span class="kv-k">Suggested threads</span><span class="kv-v" id="recThreads">—</span></div>
@@ -683,28 +832,19 @@
           </div>
         </section>
 
-        <section class="card">
-          <div class="card-head">
-            <h2 class="card-title">Models folder</h2>
-            <button class="btn sm" id="refreshBtn" type="button">Refresh</button>
-          </div>
-          <div class="stack" id="modelList" style="gap: 10px">
-            <div class="placeholder">Looking for .gguf files…</div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
+        <section class="card speed-card">
+          <div class="card-head" style="margin-bottom: 8px">
             <h2 class="card-title">Speed check</h2>
             <button class="btn sm" id="autotuneBtn" type="button">Run check</button>
           </div>
-          <div id="autotuneOut" class="placeholder" style="font-size: 13.5px">
-            Tests how many CPU threads run fastest on this computer.
+          <div id="autotuneOut" class="placeholder" style="font-size: 13px">
+            Finds the fastest CPU thread count on this computer.
           </div>
         </section>
       </aside>
 
-      <section class="card">
+      <!-- Right workspace: stretches to align flush with sidebar bottom -->
+      <section class="card workspace-card">
         <nav class="tabs" role="tablist">
           <button class="tab active" data-tab="generate" type="button">Run</button>
           <button class="tab" data-tab="speculate" type="button">Two-model test</button>
@@ -712,19 +852,33 @@
         </nav>
 
         <!-- Run Tab -->
-        <div id="tab-generate">
-          <div class="meta-line">
-            <span>Model: <strong id="statModel">none</strong></span>
-            <span>Speed: <strong id="statTps">—</strong></span>
-            <span>Memory: <strong id="statWeights">—</strong></span>
-            <span>Output: <strong id="statTokens">—</strong></span>
+        <div id="tab-generate" class="tab-panel">
+          <div class="stats-grid">
+            <div class="stat-cell">
+              <div class="stat-label">Model</div>
+              <div class="stat-val" id="statModel" title="Selected model">none</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Speed</div>
+              <div class="stat-val" id="statTps">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Memory</div>
+              <div class="stat-val" id="statWeights">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Output</div>
+              <div class="stat-val" id="statTokens">—</div>
+            </div>
           </div>
 
-          <div class="output-box" id="outputBox">
-            <span class="placeholder">Pick a model on the left, write a prompt below, and click Run. Everything stays on your computer.</span>
-          </div>
+          <div class="output-box is-empty" id="outputBox"><span class="placeholder">Pick a model on the left, write a prompt below, and click Run. Everything stays on your computer.</span></div>
 
           <div class="composer">
+            <div class="composer-head">
+              <label class="composer-label" for="prompt">Prompt</label>
+              <span class="shortcut-hint">Ctrl + Enter to run</span>
+            </div>
             <textarea id="prompt" placeholder="Write a starting prompt…">Once upon a time</textarea>
             <div class="controls-row">
               <div class="control-fields">
@@ -751,18 +905,17 @@
                 <button class="btn primary" id="genBtn" type="button">Run</button>
               </div>
             </div>
-            <div class="shortcut-hint">Tip: press Ctrl + Enter inside the prompt box to run.</div>
           </div>
         </div>
 
         <!-- Speculative Tab -->
-        <div id="tab-speculate" class="hidden">
-          <div class="controls-row" style="margin-bottom: 14px">
-            <div class="field" style="flex: 1; min-width: 190px">
+        <div id="tab-speculate" class="tab-panel hidden">
+          <div class="spec-fields">
+            <div class="field">
               <label for="draftSelect">Small draft model</label>
               <select id="draftSelect"></select>
             </div>
-            <div class="field" style="flex: 1; min-width: 190px">
+            <div class="field">
               <label for="targetSelect">Main target model</label>
               <select id="targetSelect"></select>
             </div>
@@ -775,15 +928,25 @@
               <input id="specMax" type="number" min="1" max="256" value="60" />
             </div>
           </div>
-          <div class="meta-line">
-            <span>Matches: <strong id="specAccept">—</strong></span>
-            <span>Speed: <strong id="specTps">—</strong></span>
-            <span>Main passes: <strong id="specCalls">—</strong></span>
+          <div class="stats-grid three">
+            <div class="stat-cell">
+              <div class="stat-label">Matches</div>
+              <div class="stat-val" id="specAccept">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Speed</div>
+              <div class="stat-val" id="specTps">—</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-label">Main passes</div>
+              <div class="stat-val" id="specCalls">—</div>
+            </div>
           </div>
-          <div class="output-box" id="specOutput">
-            <span class="placeholder">Pick a small draft model and a main model sharing the same tokenizer. The output matches running the main model alone.</span>
-          </div>
+          <div class="output-box is-empty" id="specOutput"><span class="placeholder">Pick a small draft model and a main model sharing the same tokenizer. The output matches running the main model alone.</span></div>
           <div class="composer">
+            <div class="composer-head">
+              <label class="composer-label" for="specPrompt">Prompt</label>
+            </div>
             <textarea id="specPrompt">Once upon a time</textarea>
             <div class="controls-row">
               <div class="control-actions">
@@ -794,7 +957,7 @@
         </div>
 
         <!-- Doctor Tab -->
-        <div id="tab-doctor" class="hidden">
+        <div id="tab-doctor" class="tab-panel hidden">
           <div class="card-head" style="margin-bottom: 6px">
             <span id="docTitle" style="font-family: var(--mono); font-size: 15px; font-weight: 600">Select a model</span>
             <span class="tag" id="docVerdict">—</span>
@@ -830,10 +993,13 @@
   const openWorkspace = () => {
     $('introScreen').classList.add('dismissed');
     $('appShell').classList.add('visible');
+    document.body.classList.remove('intro-open');
+    window.scrollTo(0, 0);
   };
   const showIntro = () => {
     $('introScreen').classList.remove('dismissed');
     $('appShell').classList.remove('visible');
+    document.body.classList.add('intro-open');
   };
   $('introScreen').addEventListener('click', openWorkspace);
   $('enterBtn').addEventListener('click', (e) => {
@@ -889,7 +1055,6 @@
     $('recQuant').textContent = hw.recommended_quant;
     $('recMax').textContent = hw.max_recommended_params;
     $('rationale').textContent = hw.rationale;
-    $('threadSummary').textContent = `${hw.logical_threads} threads`;
     $('simBanner').classList.toggle('hidden', !hw.simulated);
 
     if (state.profile === 'live') {
@@ -900,12 +1065,16 @@
     }
 
     if (hw.total_ram_bytes && hw.avail_ram_bytes != null) {
-      const used = hw.total_ram_bytes - hw.avail_ram_bytes;
+      const used = Math.max(0, hw.total_ram_bytes - hw.avail_ram_bytes);
       const pct = Math.min(100, Math.max(0, (used / hw.total_ram_bytes) * 100));
-      $('ramSummary').textContent = `${fmtBytes(hw.avail_ram_bytes)} free of ${fmtBytes(hw.total_ram_bytes)}`;
+      $('ramUsed').textContent = `${fmtBytes(used)} used`;
+      $('ramFree').textContent = `${fmtBytes(hw.avail_ram_bytes)} free`;
+      $('ramSub').textContent = `of ${fmtBytes(hw.total_ram_bytes)} total · ${hw.logical_threads} CPU threads`;
       $('ramBar').style.width = `${pct.toFixed(1)}%`;
     } else {
-      $('ramSummary').textContent = 'Memory unknown';
+      $('ramUsed').textContent = 'Memory unknown';
+      $('ramFree').textContent = '';
+      $('ramSub').textContent = `${hw.logical_threads} CPU threads`;
       $('ramBar').style.width = '0%';
     }
   }
@@ -951,6 +1120,7 @@
       btn.addEventListener('click', () => {
         state.selected = m.name;
         $('statModel').textContent = m.name;
+        $('statModel').title = m.name;
         document.querySelectorAll('.model-item').forEach((el) => el.classList.remove('active'));
         btn.classList.add('active');
         renderDoctor();
@@ -966,6 +1136,7 @@
     else if (state.models.length > 1) targetSel.value = state.models[1].name;
 
     $('statModel').textContent = state.selected;
+    $('statModel').title = state.selected;
     renderDoctor();
   }
 
@@ -1039,6 +1210,7 @@
     if (!prompt.trim()) return;
 
     const out = $('outputBox');
+    out.classList.remove('is-empty');
     out.innerHTML = '';
     const pSpan = document.createElement('span');
     pSpan.className = 'output-prompt';
@@ -1067,7 +1239,7 @@
           out.scrollTop = out.scrollHeight;
         } else if (ev === 'done') {
           $('statTps').textContent = `${data.tokens_per_sec} tok/s`;
-          $('statTokens').textContent = `${data.generated_tokens} tokens in ${data.elapsed_secs.toFixed(2)}s`;
+          $('statTokens').textContent = `${data.generated_tokens} tok · ${data.elapsed_secs.toFixed(2)}s`;
         } else if (ev === 'error') {
           gSpan.textContent += `\n[error: ${data.error}]`;
         }
@@ -1089,7 +1261,9 @@
   });
 
   $('clearBtn').addEventListener('click', () => {
-    $('outputBox').innerHTML = '<span class="placeholder">Cleared. Write a new prompt below.</span>';
+    const out = $('outputBox');
+    out.classList.add('is-empty');
+    out.innerHTML = '<span class="placeholder">Cleared. Write a new prompt below and click Run.</span>';
     $('statTps').textContent = '—';
     $('statTokens').textContent = '—';
   });
@@ -1101,6 +1275,7 @@
     if (!draft || !target || !prompt.trim()) return;
 
     const out = $('specOutput');
+    out.classList.remove('is-empty');
     out.innerHTML = '';
     const pSpan = document.createElement('span');
     pSpan.className = 'output-prompt';
@@ -1153,7 +1328,7 @@
             <div class="tune-track"><div class="tune-fill" style="width:${pct.toFixed(1)}%"></div></div>
             <span style="text-align:right">${r.gflops.toFixed(1)} GF/s</span>
           </div>`;
-      }).join('') + `<div style="margin-top:10px; color:var(--muted); font-size:13px">Fastest on this computer: <strong>${data.recommended_threads} threads</strong></div>`;
+      }).join('') + `<div style="margin-top:8px; color:var(--muted); font-size:12.5px">Fastest: <strong>${data.recommended_threads} threads</strong></div>`;
       $('threads').value = String(data.recommended_threads);
     } catch (err) {
       $('autotuneOut').textContent = 'Error: ' + err.message;

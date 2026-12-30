@@ -11,7 +11,7 @@
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white" />
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
   <img alt="Version" src="https://img.shields.io/badge/release-v0.2.1-c9623b" />
-  <img alt="Binary Size" src="https://img.shields.io/badge/binary-811.5%20KiB%20(with%20UI)-38bdf8" />
+  <img alt="Binary Size" src="https://img.shields.io/badge/binary-816.0%20KiB%20(with%20UI)-38bdf8" />
   <img alt="Tests" src="https://img.shields.io/badge/tests-36%20passed-22c55e" />
   <img alt="SIMD" src="https://img.shields.io/badge/SIMD-AVX2%2BFMA%20int8-a855f7" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-64748b" />
@@ -23,7 +23,7 @@
 
 Most inference engines either pull in giant dependency trees or crash with out-of-memory errors when you point them at a model that doesn't fit your machine. **Nyrak** is designed as a tiny, self-contained **library + CLI framework** that adapts automatically to both the **model** and the **host hardware** — from an 8 GB laptop to a high-core workstation.
 
-> **0 external crates · 811.5 KiB release binary (with embedded offline UI) · GGUF v2/v3 · Direct `Q8_0`, `Q4_0`, `Q4_K` & `Q6_K` execution · Exact greedy speculative decoding**
+> **0 external crates · 816.0 KiB release binary (with embedded offline UI) · GGUF v2/v3 · Direct `Q8_0`, `Q4_0`, `Q4_K` & `Q6_K` execution · Exact greedy speculative decoding**
 
 ---
 
@@ -204,5 +204,5 @@ tests/
 ---
 
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>811.5 KiB</strong> · <strong>36/36 tests passing</strong>
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>816.0 KiB</strong> · <strong>36/36 tests passing</strong>
 </p>
