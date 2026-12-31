@@ -33,3 +33,6 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      - name: Check optional vulkan feature
+        run: cargo check --features vulkan --locked

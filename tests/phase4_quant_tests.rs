@@ -27,7 +27,12 @@ fn q4_1_decoder_and_direct_matrix_match_exact_formula() {
     assert_eq!(m.byte_size(), 20);
     let x: Vec<f32> = (0..32).map(|i| (i as f32) * 0.1).collect();
     let expected: f32 = out.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-    assert!((m.dot_row_f32(0, &x) - expected).abs() < 1e-3);
+    let tol = 1e-4 * expected.abs().max(1.0);
+    let actual = m.dot_row_f32(0, &x);
+    assert!(
+        (actual - expected).abs() < tol,
+        "actual={actual} expected={expected} tol={tol}"
+    );
 }
 
 #[test]
@@ -81,7 +86,12 @@ fn q2_k_q3_k_q5_k_and_iq4_xs_decoders_match_reference_formulas() {
     let m = ExtQuantMatrix::from_raw_bytes(GgmlType::Iq4Xs, &iq, 1, 256).unwrap();
     let x: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.05).sin()).collect();
     let expected: f32 = oq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-    assert!((m.dot_row_f32(0, &x) - expected).abs() < 1e-3);
+    let tol = 1e-4 * expected.abs().max(1.0);
+    let actual = m.dot_row_f32(0, &x);
+    assert!(
+        (actual - expected).abs() < tol,
+        "actual={actual} expected={expected} tol={tol}"
+    );
 }
 
 #[test]

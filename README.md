@@ -11,7 +11,7 @@
   <a href="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/Parvathy333/nyrak/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Parvathy333/nyrak?color=c9623b" /></a>
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-52%20passed-22c55e" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-65%20passed-22c55e" />
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-38bdf8" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
@@ -54,7 +54,7 @@ No Python, no PyTorch, no Rust toolchain, and no external API keys required.
   <img src="assets/nyrak-ui-preview.png" alt="Nyrak Offline Web UI — warm-charcoal workspace showing Models folder, System fit, Speed check, aligned stats strip, and prompt runner" width="100%" />
 </p>
 
-The built-in web UI runs **100% offline** (strictly bound to `127.0.0.1`, zero CDNs or tracking) and starts with a smooth slide-up welcome screen displaying your detected CPU/RAM snapshot. Switch between **Run**, **Two-model test** (speculative decoding), and **Memory report** (with copyable JSON) or simulate **Edge / Laptop / Desktop / Workstation** hardware profiles right from the top bar.
+The built-in web UI runs **100% offline** (strictly bound to `127.0.0.1`, zero CDNs or tracking) and starts with a smooth slide-up welcome screen displaying your detected CPU/RAM snapshot. It provides four tabs — **Chat** (default, multi-turn SSE streaming, `localStorage` persistence, Regenerate, Clear, Export JSON/MD, system prompt, template selector including `grison`), **Raw Completion** (for base models like pre-SFT Grison), **Two-model test** (speculative decoding), and **Memory report** (showing both `Eval context (-c)` and `Trained context`) — plus a **Copy API snippet** modal for `/v1/chat/completions`, instant **Stop**, and simulated **Edge / Laptop / Desktop / Workstation** profiles.
 
 ---
 
@@ -84,13 +84,17 @@ Nyrak reads `general.architecture` from GGUF metadata and dispatches automatical
 | **Sparse MoE** | `mixtral`, `qwen2moe`, `qwen3moe` *(+ MoE layers in Llama-4/DeepSeek)* | Top-k softmax/sigmoid routing, 3D quantized `ffn_*_exps` slices, optional **shared experts** + `exp_probs_b` bias |
 | **DeepSeek-V2 / V3 / R1** | `deepseek2` | **Multi-head Latent Attention (MLA)** with compact latent KV cache, leading dense blocks, MoE + auxiliary-loss-free routing |
 | **GPT-family** | `gpt2`, `gpt` | LayerNorm (weight + bias), learned positional embeddings, combined QKV, exact `erf` GELU |
-| **Direct quantized RAM** | `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K` | Kept compressed in RAM (including 3D MoE experts!) with `AVX2+FMA` integer kernels |
-| **Decoded on load** | `F32`, `F16`, `Q5_0`, `Q5_1` | Validated and expanded to `F32` cleanly |
-| **Tokenizers** | `SentencePiece`, `GPT-2 ByteLevel BPE` | Respects explicit `tokenizer.ggml.model` (`llama`/`gemma` vs `gpt2`) |
+| **Direct quantized RAM** | `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K` *(AVX2 int8)* · `Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_XS` *(packed bytes)* | Kept compressed in RAM with zero FP32 bloat |
+| **Decoded on load** | `F32`, `F16`, `BF16`, `Q5_0`, `Q5_1` | Validated and expanded cleanly |
+| **Memory & KV cache** | Zero-copy `mmap` loader · `--kv-type f32 \| f16 \| q8_0` | `F16` = 2× less KV RAM, `Q8_0` = ~3.76× less KV RAM |
+| **Quantizer CLI** | `nyrak quantize <in.gguf> <out.gguf> --type q8_0\|q4_0` | Shrinks `F32`/`F16` models (e.g., `Grison-50M`) while keeping norms in `F32` |
+| **Tokenizers** | `SentencePiece`, `GPT-2 ByteLevel BPE` | Literal special tokens (`<\|im_end\|>`, `<\|eot_id\|>`, `<\|eos\|>`, `<\|pad\|>`, etc.) + multi-stop IDs |
 
-> **Honest verification status:** `stories15M-q4_0/q8_0` and `TinyLlama` have been run on real `.gguf` files on disk. The newer families (**Qwen2/3, Gemma 1/2/3, Phi-3/4, Mixtral/Qwen-MoE, DeepSeek2 MLA**) and `Q4_K`/`Q6_K` kernels are verified via **44 automated unit & synthetic-GGUF end-to-end tests** — real large-checkpoint testing on stronger hardware is welcome via [Issues](https://github.com/Parvathy333/nyrak/issues/new/choose)!
->
-> **Scope honesty:** Nyrak runs **text-only open-weight `.gguf` models** locally on CPU (no CUDA/Vulkan/Metal GPU backend, no closed paid APIs, no vision/audio `mmproj` encoders, and no non-Transformer SSM/Mamba layers yet).
+> **Honest verification matrix:**
+> - **Tested on real GGUF weights:** `stories15M-q4_0` / `q8_0` (CLI, `mmap`, `quantize`, `autotune --model`, Chat UI, OpenAI API, `F32`/`F16`/`Q8_0` KV), `tinyllama-1.1b-chat-v1.0.Q4_0` (`14.65 tok/s` on Ryzen 3 3250U), `qwen2.5-1.5b-instruct-q4_0` (`9.24 tok/s` on Ryzen 3 3250U), and `Grison-50M` (F32, 96–119 tok/s on Core 5 210H per user report).
+> - **Verified via synthetic unit & end-to-end tests (`65` total):** `Qwen3`, `Gemma 1/2/3`, `Phi-3/4`, `Mixtral`/`Qwen-MoE`, `DeepSeek2 MLA`, `Q4_K`/`Q6_K`/`Q4_1`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS` decoders, `Grison` chat template, `doctor` ctx capping & unknown-dtype byte sizing, and `--features vulkan` offload auto-fallback.
+> - **Not yet implemented (deferred honestly until sample GGUFs are available):** `qwen35moe`, `lfm3`, and `dory2` (non-standard delta-net / short-conv / Gated DeltaProduct + AdaLN mixers), vision/audio `mmproj` encoders, and compiled GPU compute shaders.
+> - **Optional GPU feature flag (`--features vulkan`):** `Cargo.toml` defines an opt-in zero-dep `vulkan` feature with loader discovery and hybrid offload planning (`src/backend/gpu.rs`) that automatically falls back to `CpuBackend` when no compiled SPIR-V shaders are bundled. CUDA/Vulkan validation on NVIDIA GPUs can be automated via free Google Colab / Kaggle T4 notebooks.
 
 ---
 
@@ -172,19 +176,33 @@ nyrak doctor  path/to/model.gguf
 nyrak doctor  path/to/model.gguf --json
 
 # Streaming generation (auto-detects architecture, RoPE, quant & chat template)
-nyrak run path/to/model.gguf -p "Hello!" --chat -c 4096 -n 128 --temp 0.7 --repeat-penalty 1.1 --threads 4
+nyrak run path/to/model.gguf -p "Hello!" --chat -c 4096 --kv-type q8_0 -n 128 --temp 0.7 --repeat-penalty 1.1 --threads 4
 nyrak run path/to/model.gguf -p "Once upon a time" -n 60 --temp 0.0 --threads 4 --json
 
+# Shrink an F32 / F16 GGUF model to Q8_0 or Q4_0 (keeps norms/biases in F32)
+nyrak quantize models/grison-50m.gguf models/grison-50m-q8_0.gguf --type q8_0
+
 # Interactive multi-turn chat REPL (auto chat template + multi-stop tokens)
-nyrak chat path/to/model.gguf -c 4096 -n 128 --temp 0.7 --threads 4
+nyrak chat path/to/model.gguf -c 4096 --kv-type f16 -n 128 --temp 0.7 --threads 4
 
 # Exact greedy speculative decoding (draft + target sharing the same tokenizer)
 nyrak speculate draft.gguf target.gguf -p "Once upon a time" -n 60 --gamma 4 --threads 4 --json
 
-# Host CPU thread autotuning & micro-benchmarks
-nyrak autotune
+# Model-aware thread autotuning (recommended on hybrid P/E-core CPUs) & micro-benchmarks
+nyrak autotune --model path/to/model.gguf
 nyrak bench
 ```
+
+### Packaging Companion Bundle (`Grison-50M` Example)
+```text
+grison-bundle/
+├── nyrak.exe                 # Double-click to launch offline Chat UI
+└── models/
+    └── grison-50m.gguf       # Or quantized via `nyrak quantize --type q8_0`
+```
+- **Base completion (pre-SFT):** Use the **Raw Completion** tab (or `nyrak run --template raw`).
+- **SFT chat:** Select **`grison`** in the Chat template dropdown (`<|user|>question<|assistant|>answer<|eos|>`, no newlines, no `</s>`).
+- **Tune threads once:** Run `nyrak autotune --model models/grison-50m.gguf` to pick the fastest core count on hybrid P/E-core laptops.
 
 ### Embed as a Rust Library
 ```rust
@@ -244,7 +262,7 @@ src/
 ├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI entry point
-tests/                        # 52 unit & integration tests across 11 test files
+tests/                        # 65 unit & integration tests across 15 test files
 CONTRIBUTING.md               # Contribution guidelines
 SECURITY.md                   # Local trust boundary & security reporting
 LICENSE                       # MIT License
