@@ -220,6 +220,25 @@ impl Q4_0Matrix {
         let s = row * bpr;
         dot_row_q4_0_q8_0_unsigned(&self.blocks[s..s + bpr], x_q8, x_sums)
     }
+
+    #[inline]
+    pub fn dot_4rows_preq(
+        &self,
+        row: usize,
+        x_q8: &[Q8_0Block],
+        x_sums: &[i32],
+    ) -> (f32, f32, f32, f32) {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_4rows_q4_0_q8_0_unsigned(
+            &self.blocks[s..s + bpr],
+            &self.blocks[s + bpr..s + 2 * bpr],
+            &self.blocks[s + 2 * bpr..s + 3 * bpr],
+            &self.blocks[s + 3 * bpr..s + 4 * bpr],
+            x_q8,
+            x_sums,
+        )
+    }
 }
 
 /// Computes `y = W * x` using unsigned `Q4_0 × Q8_0` 4-row tiled AVX2 integer dot products.
@@ -464,6 +483,19 @@ impl Q8_0Matrix {
         let s = row * bpr;
         dot_row_q8_0_q8_0(&self.blocks[s..s + bpr], x_q8)
     }
+
+    #[inline]
+    pub fn dot_4rows_preq(&self, row: usize, x_q8: &[Q8_0Block]) -> (f32, f32, f32, f32) {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_4rows_q8_0_q8_0(
+            &self.blocks[s..s + bpr],
+            &self.blocks[s + bpr..s + 2 * bpr],
+            &self.blocks[s + 2 * bpr..s + 3 * bpr],
+            &self.blocks[s + 3 * bpr..s + 4 * bpr],
+            x_q8,
+        )
+    }
 }
 
 /// Computes `y = W * x` using `Q8_0`-quantized activations + 4-row tiled AVX2 integer dot products.
@@ -645,6 +677,18 @@ impl Q4KMatrix {
         let s = row * bpr;
         dot_row_q4_k_q8_0(&self.blocks[s..s + bpr], x_q8)
     }
+
+    #[inline]
+    pub fn dot_2rows_preq(&self, row: usize, x_q8: &[Q8_0Block], x_sums: &[i32]) -> (f32, f32) {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_2rows_q4_k_q8_0(
+            &self.blocks[s..s + bpr],
+            &self.blocks[s + bpr..s + 2 * bpr],
+            x_q8,
+            x_sums,
+        )
+    }
 }
 
 /// Computes `y = W * x` using 2-row tiled `Q4_K × Q8_0` with precomputed `x_sums`.
@@ -809,6 +853,17 @@ impl Q6KMatrix {
         let bpr = self.blocks_per_row();
         let s = row * bpr;
         dot_row_q6_k_q8_0(&self.blocks[s..s + bpr], x_q8)
+    }
+
+    #[inline]
+    pub fn dot_2rows_preq(&self, row: usize, x_q8: &[Q8_0Block]) -> (f32, f32) {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_2rows_q6_k_q8_0(
+            &self.blocks[s..s + bpr],
+            &self.blocks[s + bpr..s + 2 * bpr],
+            x_q8,
+        )
     }
 }
 

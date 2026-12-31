@@ -61,15 +61,16 @@ impl CpuBackend {
     where
         F: Fn(usize, &mut [f32]) + Sync,
     {
-        const MIN_WORK: usize = 128 * 1024;
+        // Avoid waking SpinPool workers on small matrices (e.g. 576x576) where barrier latency dominates.
+        const MIN_WORK: usize = 256 * 1024;
         let work = rows.saturating_mul(cols);
-        let Some(pool) = self.pool.as_ref().filter(|_| work >= MIN_WORK && rows >= 8) else {
+        let Some(pool) = self.pool.as_ref().filter(|_| work >= MIN_WORK && rows >= 16) else {
             f(0, y);
             return;
         };
 
-        let threads = pool.num_threads();
-        let chunk_rows = rows.div_ceil(threads).max(4);
+        let useful_threads = (work / MIN_WORK).clamp(1, pool.num_threads());
+        let chunk_rows = rows.div_ceil(useful_threads).max(8);
         // Align chunk_rows to multiple of 4 so 4-row tiled AVX2 kernels stay saturated.
         let chunk_rows = (chunk_rows + 3) & !3;
         let total_chunks = rows.div_ceil(chunk_rows);

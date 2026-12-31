@@ -241,26 +241,113 @@ impl WeightMatrix {
         backend.parallel_dispatch(n_tasks, &|task| {
             let r0 = task * r_chunk;
             let r1 = (r0 + r_chunk).min(rows);
-            for r in r0..r1 {
-                for b in 0..b_len {
-                    let val = match self {
-                        Self::F32 { data, .. } => {
-                            let row = &data[r * cols..(r + 1) * cols];
+            let mut r = r0;
+            match self {
+                Self::Q4_0(m) => {
+                    while r + 4 <= r1 {
+                        for b in 0..b_len {
+                            let (v0, v1, v2, v3) =
+                                m.dot_4rows_preq(r, &x_q8_batch[b].blocks, &x_q8_batch[b].sums);
+                            let base = b * rows + r;
+                            // SAFETY: tasks own disjoint row ranges `r0..r1`.
+                            unsafe {
+                                let p = (y_ptr as *mut f32).add(base);
+                                *p = v0;
+                                *p.add(1) = v1;
+                                *p.add(2) = v2;
+                                *p.add(3) = v3;
+                            }
+                        }
+                        r += 4;
+                    }
+                    while r < r1 {
+                        for b in 0..b_len {
+                            let v = m.dot_row_preq(r, &x_q8_batch[b].blocks, &x_q8_batch[b].sums);
+                            unsafe { *(y_ptr as *mut f32).add(b * rows + r) = v; }
+                        }
+                        r += 1;
+                    }
+                }
+                Self::Q8_0(m) => {
+                    while r + 4 <= r1 {
+                        for b in 0..b_len {
+                            let (v0, v1, v2, v3) = m.dot_4rows_preq(r, &x_q8_batch[b].blocks);
+                            let base = b * rows + r;
+                            unsafe {
+                                let p = (y_ptr as *mut f32).add(base);
+                                *p = v0;
+                                *p.add(1) = v1;
+                                *p.add(2) = v2;
+                                *p.add(3) = v3;
+                            }
+                        }
+                        r += 4;
+                    }
+                    while r < r1 {
+                        for b in 0..b_len {
+                            let v = m.dot_row_preq(r, &x_q8_batch[b].blocks);
+                            unsafe { *(y_ptr as *mut f32).add(b * rows + r) = v; }
+                        }
+                        r += 1;
+                    }
+                }
+                Self::Q4K(m) => {
+                    while r + 2 <= r1 {
+                        for b in 0..b_len {
+                            let (v0, v1) =
+                                m.dot_2rows_preq(r, &x_q8_batch[b].blocks, &x_q8_batch[b].sums);
+                            let base = b * rows + r;
+                            unsafe {
+                                let p = (y_ptr as *mut f32).add(base);
+                                *p = v0;
+                                *p.add(1) = v1;
+                            }
+                        }
+                        r += 2;
+                    }
+                    if r < r1 {
+                        for b in 0..b_len {
+                            let v = m.dot_row_preq(r, &x_q8_batch[b].blocks);
+                            unsafe { *(y_ptr as *mut f32).add(b * rows + r) = v; }
+                        }
+                    }
+                }
+                Self::Q6K(m) => {
+                    while r + 2 <= r1 {
+                        for b in 0..b_len {
+                            let (v0, v1) = m.dot_2rows_preq(r, &x_q8_batch[b].blocks);
+                            let base = b * rows + r;
+                            unsafe {
+                                let p = (y_ptr as *mut f32).add(base);
+                                *p = v0;
+                                *p.add(1) = v1;
+                            }
+                        }
+                        r += 2;
+                    }
+                    if r < r1 {
+                        for b in 0..b_len {
+                            let v = m.dot_row_preq(r, &x_q8_batch[b].blocks);
+                            unsafe { *(y_ptr as *mut f32).add(b * rows + r) = v; }
+                        }
+                    }
+                }
+                Self::F32 { data, .. } => {
+                    for rr in r0..r1 {
+                        let row = &data[rr * cols..(rr + 1) * cols];
+                        for b in 0..b_len {
                             let xb = &x_batch[b * cols..(b + 1) * cols];
-                            crate::backend::simd::dot_f32_fast(row, xb)
+                            let v = crate::backend::simd::dot_f32_fast(row, xb);
+                            unsafe { *(y_ptr as *mut f32).add(b * rows + rr) = v; }
                         }
-                        Self::Q4_0(m) => {
-                            m.dot_row_preq(r, &x_q8_batch[b].blocks, &x_q8_batch[b].sums)
+                    }
+                }
+                Self::Ext(m) => {
+                    for rr in r0..r1 {
+                        for b in 0..b_len {
+                            let v = m.dot_row_f32(rr, &x_batch[b * cols..(b + 1) * cols]);
+                            unsafe { *(y_ptr as *mut f32).add(b * rows + rr) = v; }
                         }
-                        Self::Q8_0(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
-                        Self::Q4K(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
-                        Self::Q6K(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
-                        Self::Ext(m) => m.dot_row_f32(r, &x_batch[b * cols..(b + 1) * cols]),
-                    };
-                    // SAFETY: tasks own disjoint row ranges `r0..r1`, so index `b * rows + r` is unique.
-                    unsafe {
-                        let p = (y_ptr as *mut f32).add(b * rows + r);
-                        *p = val;
                     }
                 }
             }

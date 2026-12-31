@@ -22,7 +22,7 @@ fn print_usage() {
          \tnyrak chat <model.gguf> [options]              Interactive prompt loop (loads once)\n\
          \tnyrak ui [--port 8787] [--host 127.0.0.1] [--api-key K] [-c N] [--models ./models] [--open]\n\
          \tnyrak quantize <in.gguf> <out.gguf> [--type q8_0|q4_0]\n\
-         \tnyrak autotune                                 Find optimal thread count for this CPU\n\
+         \tnyrak autotune [--model <model.gguf>]          Find optimal thread count for this CPU\n\
          \tnyrak bench                                    Run local CPU micro-benchmarks\n\
          \tnyrak help                                     Show this message\n\
          \n\
@@ -149,29 +149,84 @@ fn run_doctor(args: &[String]) {
     }
 }
 
-fn run_autotune() {
+fn run_autotune(args: &[String]) {
     let host = HostInfo::detect();
-    let rows = 1024usize;
-    let cols = 1024usize;
-    let iters = 30usize;
-
-    let mut w = Vec::with_capacity(rows * cols);
-    for i in 0..(rows * cols) {
-        let v = ((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) as f32;
-        w.push((v / 32768.0) - 1.0);
+    let mut model_path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" => {
+                model_path = args.get(i + 1).cloned();
+                i += 2;
+            }
+            other if model_path.is_none() && !other.starts_with('-') => {
+                model_path = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown autotune option: {other}");
+                std::process::exit(1);
+            }
+        }
     }
-    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).sin()).collect();
-    let mut y = vec![0.0f32; rows];
 
-    let mut candidates = vec![1usize, 2, 4];
-    if host.logical_threads > 4 {
+    let mut candidates = vec![1usize, 2, 4, 6, 8];
+    if host.logical_threads > 8 {
         candidates.push(host.logical_threads);
     }
     candidates.retain(|&t| t <= host.logical_threads.max(1));
     candidates.dedup();
 
+    // Model-aware autotune: benchmark actual end-to-end generation on the target model.
+    if let Some(path) = model_path {
+        let gguf = GgufFile::load(&path).unwrap_or_else(|err| {
+            eprintln!("failed to load '{path}': {err}");
+            std::process::exit(1);
+        });
+        let tok = Tokenizer::from_gguf(&gguf).unwrap_or_else(|err| {
+            eprintln!("failed to load tokenizer: {err}");
+            std::process::exit(1);
+        });
+        let prompt_ids = tok.encode("Once upon a time", tok.bos_id.is_some());
+        println!("Nyrak Autotune (model-aware) — '{path}'");
+        let mut best_t = 1usize;
+        let mut best_tg = 0.0f64;
+        for t in candidates {
+            let Ok(mut model) = load_model_auto_with_ctx(&gguf, CpuBackend::new(t), None, Some(256)) else {
+                continue;
+            };
+            let mut sampler = Sampler::new(SamplerConfig::default());
+            let _ = generate_tokens_with_control(&mut model, &mut sampler, &prompt_ids, 4, &[], None, |_| {});
+            let Ok((_, stats)) = generate_tokens_with_control(&mut model, &mut sampler, &prompt_ids, 32, &[], None, |_| {}) else {
+                continue;
+            };
+            let tg = stats.decode_tokens_per_sec();
+            let pp = stats.prefill_tokens_per_sec();
+            println!("  {t} thread(s):  {tg:.1} tg tok/s  |  {pp:.1} pp tok/s");
+            if tg > best_tg {
+                best_tg = tg;
+                best_t = t;
+            }
+        }
+        println!("Recommended threads for '{path}': {best_t} thread(s) ({best_tg:.1} tg tok/s)");
+        return;
+    }
+
+    // Default shape autotune: Q4_0 matvec at realistic small-LLM dimensions (576x1536 FFN & 1024x1024).
+    let rows = 1024usize;
+    let cols = 1024usize;
+    let iters = 30usize;
+    let mut w = Vec::with_capacity(rows * cols);
+    for idx in 0..(rows * cols) {
+        let v = ((idx.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) as f32;
+        w.push((v / 32768.0) - 1.0);
+    }
+    let w_q4 = Q4_0Matrix::from_f32(&w, rows, cols).expect("valid dims");
+    let x: Vec<f32> = (0..cols).map(|idx| ((idx as f32) * 0.013).sin()).collect();
+    let mut y = vec![0.0f32; rows];
+
     println!(
-        "Nyrak Autotune — probing {} threads on {rows}x{cols} FP32 matvec ({iters} iters)",
+        "Nyrak Autotune — probing {} threads on {rows}x{cols} Q4_0 int8 matvec ({iters} iters; pass --model for exact model tuning)",
         host.logical_threads
     );
     let flops = 2.0 * (rows as f64) * (cols as f64) * (iters as f64);
@@ -180,10 +235,10 @@ fn run_autotune() {
 
     for t in candidates {
         let cpu = CpuBackend::new(t);
-        cpu.matvec(&w, rows, cols, &x, &mut y).unwrap();
+        cpu.matvec_q4_0(&w_q4, &x, &mut y).unwrap();
         let start = Instant::now();
         for _ in 0..iters {
-            cpu.matvec(&w, rows, cols, &x, &mut y).unwrap();
+            cpu.matvec_q4_0(&w_q4, &x, &mut y).unwrap();
         }
         let secs = start.elapsed().as_secs_f64();
         let ms = secs * 1000.0 / iters as f64;
@@ -1054,7 +1109,7 @@ fn main() {
         },
         Some("doctor") => run_doctor(&args[2..]),
         Some("quantize") => run_quantize(&args[2..]),
-        Some("autotune") => run_autotune(),
+        Some("autotune") => run_autotune(&args[2..]),
         Some("ui") | Some("serve") => run_ui(&args[2..]),
         Some("run") => run_generate(&args[2..]),
         Some("speculate") => run_speculate(&args[2..]),

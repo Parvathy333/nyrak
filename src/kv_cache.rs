@@ -332,9 +332,22 @@ fn dot_cached(
         CacheStorage::F32(k) => crate::backend::simd::dot_f32_fast(q_head, &k[base..base + head_dim]),
         CacheStorage::F16(k) => {
             let ks = &k[base..base + head_dim];
-            let mut acc = 0.0f32;
-            for i in 0..head_dim {
+            let mut a0 = 0.0f32;
+            let mut a1 = 0.0f32;
+            let mut a2 = 0.0f32;
+            let mut a3 = 0.0f32;
+            let mut i = 0usize;
+            while i + 4 <= head_dim {
+                a0 += q_head[i] * f16_to_f32(ks[i]);
+                a1 += q_head[i + 1] * f16_to_f32(ks[i + 1]);
+                a2 += q_head[i + 2] * f16_to_f32(ks[i + 2]);
+                a3 += q_head[i + 3] * f16_to_f32(ks[i + 3]);
+                i += 4;
+            }
+            let mut acc = (a0 + a1) + (a2 + a3);
+            while i < head_dim {
                 acc += q_head[i] * f16_to_f32(ks[i]);
+                i += 1;
             }
             acc
         }
@@ -384,8 +397,17 @@ fn axpy_cached(
         }
         CacheStorage::F16(v) => {
             let vs = &v[base..base + head_dim];
-            for i in 0..head_dim {
+            let mut i = 0usize;
+            while i + 4 <= head_dim {
                 out_head[i] += weight * f16_to_f32(vs[i]);
+                out_head[i + 1] += weight * f16_to_f32(vs[i + 1]);
+                out_head[i + 2] += weight * f16_to_f32(vs[i + 2]);
+                out_head[i + 3] += weight * f16_to_f32(vs[i + 3]);
+                i += 4;
+            }
+            while i < head_dim {
+                out_head[i] += weight * f16_to_f32(vs[i]);
+                i += 1;
             }
         }
         CacheStorage::Q8_0 {
