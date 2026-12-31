@@ -3,12 +3,13 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Nyrak — Offline Model Runner</title>
+<title>Nyrak — Local AI Workspace</title>
 <style>
   :root {
     --bg: #1c1b18;
     --surface: #24221e;
     --surface-2: #2d2b26;
+    --surface-3: #34312b;
     --border: #3a3730;
     --border-strong: #4e4a41;
     --ink: #ede8df;
@@ -16,6 +17,8 @@
     --faint: #8c8477;
     --accent: #c9623b;
     --accent-hover: #b3532f;
+    --accent-soft: #2e2520;
+    --accent-border: #5a3829;
     --ok: #78b38b;
     --ok-bg: #223027;
     --warn: #d4a359;
@@ -24,7 +27,7 @@
     --err-bg: #332221;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --maxw: 1280px;
+    --maxw: 1320px;
   }
 
   * { box-sizing: border-box; }
@@ -39,16 +42,10 @@
     min-height: 100vh;
     -webkit-font-smoothing: antialiased;
   }
-  body.intro-open {
-    overflow: hidden;
-  }
+  body.intro-open { overflow: hidden; }
+  button, select, input, textarea { font: inherit; color: inherit; }
 
-  button, select, input, textarea {
-    font: inherit;
-    color: inherit;
-  }
-
-  /* ── Intro / Welcome Curtain ── */
+  /* ── Welcome Curtain ── */
   .intro-screen {
     position: fixed;
     inset: 0;
@@ -94,29 +91,25 @@
     font-weight: 700;
     letter-spacing: -0.03em;
     line-height: 1.05;
-    color: var(--ink);
   }
   .intro-desc {
     margin: 0;
     font-size: clamp(16.5px, 2.2vw, 19px);
     color: var(--muted);
-    max-width: 460px;
+    max-width: 470px;
     line-height: 1.55;
   }
   .intro-facts {
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 8px 18px;
+    gap: 8px 16px;
     margin: 6px 0 4px;
     font-size: 14px;
     color: var(--faint);
     font-variant-numeric: tabular-nums;
   }
-  .intro-facts strong {
-    color: var(--ink);
-    font-weight: 600;
-  }
+  .intro-facts strong { color: var(--ink); font-weight: 600; }
   .intro-btn {
     margin-top: 8px;
     padding: 13px 32px;
@@ -129,15 +122,8 @@
     cursor: pointer;
     transition: background 0.15s, transform 0.15s;
   }
-  .intro-btn:hover {
-    background: var(--accent-hover);
-    transform: translateY(-1px);
-  }
-  .intro-hint {
-    margin-top: 4px;
-    font-size: 13px;
-    color: var(--faint);
-  }
+  .intro-btn:hover { background: var(--accent-hover); transform: translateY(-1px); }
+  .intro-hint { margin-top: 4px; font-size: 13px; color: var(--faint); }
 
   /* ── App Shell ── */
   .app-shell {
@@ -148,12 +134,9 @@
     transform: translateY(16px);
     transition: opacity 0.45s ease 0.15s, transform 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.1s;
   }
-  .app-shell.visible {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  .app-shell.visible { opacity: 1; transform: translateY(0); }
 
-  /* Sticky Header — aligned flush with workspace grid */
+  /* Sticky Header */
   .topbar {
     position: sticky;
     top: 0;
@@ -165,7 +148,7 @@
   .topbar-inner {
     max-width: var(--maxw);
     margin: 0 auto;
-    padding: 12px 24px;
+    padding: 11px 24px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -190,15 +173,8 @@
     color: var(--ink);
   }
   .brand-home:hover { color: var(--accent); }
-  .brand-sep {
-    width: 1px;
-    height: 16px;
-    background: var(--border-strong);
-  }
-  .brand-sub {
-    font-size: 13.5px;
-    color: var(--muted);
-  }
+  .brand-sep { width: 1px; height: 16px; background: var(--border-strong); }
+  .brand-sub { font-size: 13.5px; color: var(--muted); }
   .simd-note {
     font-family: var(--mono);
     font-size: 12px;
@@ -213,15 +189,12 @@
   .top-controls {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
   }
-  .profile-label {
-    font-size: 13.5px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
+  .profile-label { font-size: 13px; color: var(--muted); white-space: nowrap; }
 
-  select, input[type="number"], textarea {
+  select, input[type="number"], input[type="text"], textarea {
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
     border-radius: 7px;
@@ -230,10 +203,7 @@
     color: var(--ink);
     outline: none;
   }
-  select option {
-    background: var(--surface);
-    color: var(--ink);
-  }
+  select option { background: var(--surface); color: var(--ink); }
   select:focus, input:focus, textarea:focus {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px rgba(201, 98, 59, 0.22);
@@ -244,9 +214,9 @@
     width: 100%;
     max-width: var(--maxw);
     margin: 0 auto;
-    padding: 20px 24px 20px;
+    padding: 18px 24px 16px;
     display: grid;
-    grid-template-columns: 320px minmax(0, 1fr);
+    grid-template-columns: 316px minmax(0, 1fr);
     gap: 18px;
     align-items: stretch;
     flex: 1;
@@ -271,24 +241,15 @@
     gap: 10px;
     margin-bottom: 12px;
   }
-  .card-title {
-    margin: 0;
-    font-size: 14.5px;
-    font-weight: 600;
-    color: var(--ink);
-  }
+  .card-title { margin: 0; font-size: 14.5px; font-weight: 600; color: var(--ink); }
   .workspace-card {
     display: flex;
     flex-direction: column;
-    padding: 16px 22px 20px;
+    padding: 14px 22px 18px;
     min-width: 0;
   }
-  .tab-panel {
-    display: flex;
-    flex-direction: column;
-    flex: 1;
-    min-width: 0;
-  }
+  .tab-panel { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+  .hidden { display: none !important; }
 
   /* Tags */
   .tag {
@@ -305,12 +266,14 @@
   .tag.warn { background: var(--warn-bg); color: var(--warn); }
   .tag.err { background: var(--err-bg); color: var(--err); }
 
-  /* Model picker */
+  /* Model Picker */
   .model-list {
     display: flex;
     flex-direction: column;
     gap: 8px;
     min-width: 0;
+    max-height: 280px;
+    overflow-y: auto;
   }
   .model-item {
     width: 100%;
@@ -326,16 +289,8 @@
     transition: border-color 0.14s, background 0.14s;
   }
   .model-item:hover { border-color: var(--border-strong); }
-  .model-item.active {
-    border-color: var(--accent);
-    background: #2c241f;
-  }
-  .model-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
+  .model-item.active { border-color: var(--accent); background: #2c241f; }
+  .model-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .model-name {
     font-family: var(--mono);
     font-size: 12.5px;
@@ -346,54 +301,16 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .model-meta {
-    font-size: 12.5px;
-    color: var(--faint);
-  }
+  .model-meta { font-size: 12px; color: var(--faint); }
 
-  /* System fit card */
-  .ram-row {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-    font-variant-numeric: tabular-nums;
-  }
-  .ram-used {
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--ink);
-  }
-  .ram-free {
-    font-size: 13px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .ram-sub {
-    font-size: 12px;
-    color: var(--faint);
-    margin: 2px 0 8px;
-    font-variant-numeric: tabular-nums;
-  }
-  .bar-track {
-    width: 100%;
-    height: 6px;
-    background: var(--surface-2);
-    border-radius: 999px;
-    overflow: hidden;
-    margin-bottom: 12px;
-  }
-  .bar-fill {
-    height: 100%;
-    background: var(--accent);
-    border-radius: 999px;
-    transition: width 0.25s ease;
-  }
-  .kv-list {
-    display: flex;
-    flex-direction: column;
-    font-size: 13px;
-  }
+  /* System Fit Card */
+  .ram-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
+  .ram-used { font-size: 15px; font-weight: 600; color: var(--ink); }
+  .ram-free { font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .ram-sub { font-size: 12px; color: var(--faint); margin: 2px 0 8px; font-variant-numeric: tabular-nums; }
+  .bar-track { width: 100%; height: 6px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin-bottom: 12px; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s ease; }
+  .kv-list { display: flex; flex-direction: column; font-size: 13px; }
   .kv-row {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
@@ -402,10 +319,7 @@
     padding: 6px 0;
     border-top: 1px solid var(--border);
   }
-  .kv-k {
-    color: var(--muted);
-    white-space: nowrap;
-  }
+  .kv-k { color: var(--muted); white-space: nowrap; }
   .kv-v {
     font-family: var(--mono);
     font-size: 12px;
@@ -434,9 +348,7 @@
   }
 
   /* Speed check card */
-  .speed-card {
-    margin-top: auto;
-  }
+  .speed-card { margin-top: auto; }
   .tune-row {
     display: grid;
     grid-template-columns: 34px 1fr 78px;
@@ -446,17 +358,8 @@
     font-size: 12px;
     margin-top: 7px;
   }
-  .tune-track {
-    height: 6px;
-    background: var(--surface-2);
-    border-radius: 999px;
-    overflow: hidden;
-  }
-  .tune-fill {
-    height: 100%;
-    background: var(--border-strong);
-    border-radius: 999px;
-  }
+  .tune-track { height: 6px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
+  .tune-fill { height: 100%; background: var(--border-strong); border-radius: 999px; }
   .tune-best .tune-fill { background: var(--ok); }
   .tune-best { color: var(--ok); font-weight: 600; }
 
@@ -464,59 +367,56 @@
   .btn {
     cursor: pointer;
     border-radius: 7px;
-    padding: 8px 15px;
+    padding: 7px 14px;
     border: 1px solid var(--border-strong);
     background: var(--surface-2);
     color: var(--ink);
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 500;
     transition: background 0.14s, border-color 0.14s;
     white-space: nowrap;
   }
-  .btn:hover:not(:disabled) {
-    background: #36332d;
-    border-color: #625d52;
-  }
+  .btn:hover:not(:disabled) { background: var(--surface-3); border-color: #625d52; }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn.primary {
     background: var(--accent);
     border-color: var(--accent);
     color: #fffdf9;
     font-weight: 600;
-    padding: 8px 22px;
+    padding: 7px 20px;
   }
-  .btn.primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-    border-color: var(--accent-hover);
+  .btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn.danger {
+    background: var(--err-bg);
+    border-color: rgba(217, 122, 114, 0.45);
+    color: var(--err);
+    font-weight: 600;
   }
-  .btn.sm { padding: 4px 11px; font-size: 12.5px; }
+  .btn.danger:hover:not(:disabled) { background: #412927; }
+  .btn.sm { padding: 4px 10px; font-size: 12.5px; }
 
   /* Tabs */
   .tabs {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 26px;
+    align-items: center;
+    gap: 4px 24px;
     border-bottom: 1px solid var(--border);
-    margin-bottom: 16px;
+    margin-bottom: 14px;
   }
   .tab {
     cursor: pointer;
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    padding: 2px 2px 10px;
-    font-size: 15px;
+    padding: 4px 2px 10px;
+    font-size: 14.5px;
     font-weight: 500;
     color: var(--muted);
     white-space: nowrap;
   }
   .tab:hover { color: var(--ink); }
-  .tab.active {
-    color: var(--ink);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-  .hidden { display: none !important; }
+  .tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
 
   /* Aligned Stat Strip */
   .stats-grid {
@@ -527,18 +427,12 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     overflow: hidden;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
   }
-  .stats-grid.three {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-  .stat-cell {
-    background: var(--bg);
-    padding: 9px 12px;
-    min-width: 0;
-  }
+  .stats-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .stat-cell { background: var(--bg); padding: 8px 12px; min-width: 0; }
   .stat-label {
-    font-size: 11.5px;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--faint);
@@ -546,7 +440,7 @@
   }
   .stat-val {
     font-family: var(--mono);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--ink);
     white-space: nowrap;
@@ -555,17 +449,100 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Output Box — flex-centered when empty, crisp left-aligned pre-wrap when active */
+  /* Chat Thread */
+  .chat-thread {
+    flex: 1;
+    min-height: 290px;
+    max-height: 500px;
+    overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .chat-thread.is-empty {
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+  .msg-row { display: flex; flex-direction: column; max-width: 86%; gap: 4px; }
+  .msg-row.user { align-self: flex-end; align-items: flex-end; }
+  .msg-row.assistant { align-self: flex-start; align-items: flex-start; }
+  .msg-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--faint);
+  }
+  .msg-bubble {
+    padding: 11px 14px;
+    border-radius: 10px;
+    font-size: 15px;
+    line-height: 1.6;
+    word-break: break-word;
+    white-space: pre-wrap;
+    width: fit-content;
+    max-width: 100%;
+  }
+  .msg-row.user .msg-bubble {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--ink);
+  }
+  .msg-row.assistant .msg-bubble {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--ink);
+  }
+  .msg-bubble code {
+    font-family: var(--mono);
+    font-size: 13px;
+    background: var(--surface-2);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .msg-bubble pre {
+    margin: 8px 0;
+    padding: 10px 12px;
+    background: #171613;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow-x: auto;
+    white-space: pre;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .msg-bubble pre code {
+    background: transparent;
+    padding: 0;
+    font-size: inherit;
+  }
+  .msg-copy {
+    background: transparent;
+    border: none;
+    padding: 0;
+    font-size: 11.5px;
+    color: var(--faint);
+    cursor: pointer;
+  }
+  .msg-copy:hover { color: var(--ink); }
+
+  /* Raw Output Box */
   .output-box {
     flex: 1;
-    min-height: 210px;
+    min-height: 240px;
     max-height: 460px;
     overflow-y: auto;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 18px 20px;
-    font-size: 16.5px;
+    font-size: 16px;
     line-height: 1.65;
     white-space: pre-wrap;
     word-break: break-word;
@@ -577,107 +554,134 @@
     text-align: center;
     white-space: normal;
   }
-  .output-prompt {
-    color: #e0916d;
-    font-weight: 500;
-  }
+  .output-prompt { color: #e0916d; font-weight: 500; }
   .output-gen { color: var(--ink); }
   .placeholder {
     color: var(--faint);
-    font-size: 14.5px;
-    max-width: 420px;
-    line-height: 1.5;
+    font-size: 14px;
+    max-width: 440px;
+    line-height: 1.55;
+  }
+  .placeholder strong { color: var(--muted); font-weight: 600; }
+
+  /* System Prompt Drawer */
+  .sys-drawer {
+    margin-top: 10px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .sys-drawer summary {
+    cursor: pointer;
+    user-select: none;
+    padding: 2px 0;
+    width: fit-content;
+  }
+  .sys-drawer summary:hover { color: var(--ink); }
+  .sys-drawer textarea {
+    margin-top: 8px;
+    min-height: 54px;
+    font-size: 13.5px;
   }
 
   /* Composer */
-  .composer {
+  .composer { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  .composer-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .composer-label { font-size: 13px; font-weight: 600; color: var(--muted); }
+  .shortcut-hint { font-size: 12px; color: var(--faint); }
+  textarea { width: 100%; min-height: 70px; resize: vertical; font-size: 15px; line-height: 1.5; padding: 10px 12px; }
+  .action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .action-left, .action-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+  /* Export popover */
+  .export-menu { position: relative; }
+  .export-menu summary { list-style: none; }
+  .export-menu summary::-webkit-details-marker { display: none; }
+  .export-popover {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 0;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 4px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    margin-top: 14px;
+    min-width: 148px;
+    z-index: 30;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   }
-  .composer-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
+  .export-popover button {
+    background: transparent;
+    border: none;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 13px;
+    cursor: pointer;
   }
-  .composer-label {
+  .export-popover button:hover { background: var(--surface-2); }
+
+  /* Shared Settings Panel */
+  .settings-drawer {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .settings-drawer summary {
+    cursor: pointer;
+    user-select: none;
     font-size: 13px;
     font-weight: 600;
     color: var(--muted);
-  }
-  .shortcut-hint {
-    font-size: 12px;
-    color: var(--faint);
-  }
-  textarea {
-    width: 100%;
-    min-height: 76px;
-    resize: vertical;
-    font-size: 15.5px;
-    line-height: 1.5;
-    padding: 11px 13px;
-  }
-  .controls-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .control-fields {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 10px;
-  }
-  .control-actions {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 8px;
-    margin-left: auto;
   }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+  .settings-drawer summary:hover { color: var(--ink); }
+  .settings-grid {
+    margin-top: 10px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    gap: 10px;
   }
-  .field label {
-    font-size: 12.5px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .field input[type="number"] {
-    width: 78px;
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .field input[type="number"], .field select {
+    width: 100%;
     font-family: var(--mono);
-    font-size: 13.5px;
-    padding: 7px 9px;
+    font-size: 13px;
+    padding: 6px 8px;
   }
+  .field.wide { grid-column: span 2; }
+  .field.wide select { font-family: var(--sans); }
 
-  /* Speculate top fields */
+  /* Speculative Tab */
   .spec-fields {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 86px 92px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 92px 96px;
     gap: 10px;
-    margin-bottom: 14px;
-  }
-  .spec-fields select,
-  .spec-fields input[type="number"] {
-    width: 100%;
+    margin-bottom: 12px;
   }
 
-  /* Doctor table */
-  .doc-table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 8px 0 4px;
-    font-size: 14px;
+  /* Doctor Tab */
+  .doc-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-size: 13px;
+    color: var(--muted);
   }
-  .doc-table td {
-    padding: 10px 6px;
-    border-bottom: 1px solid var(--border);
-  }
+  .doc-controls input { width: 96px; font-family: var(--mono); font-size: 13px; padding: 5px 8px; }
+  .doc-table { width: 100%; border-collapse: collapse; margin: 6px 0 4px; font-size: 14px; }
+  .doc-table td { padding: 9px 6px; border-bottom: 1px solid var(--border); }
   .doc-table td:first-child { color: var(--muted); }
   .doc-table td:last-child {
     font-family: var(--mono);
@@ -686,17 +690,8 @@
     color: var(--ink);
     word-break: break-word;
   }
-  .rec-list {
-    margin: 12px 0 0;
-    padding-left: 18px;
-    color: var(--muted);
-    font-size: 14px;
-  }
-  .json-toggle {
-    margin-top: 16px;
-    font-size: 13.5px;
-    color: var(--muted);
-  }
+  .rec-list { margin: 12px 0 0; padding-left: 18px; color: var(--muted); font-size: 14px; }
+  .json-toggle { margin-top: 14px; font-size: 13.5px; color: var(--muted); }
   .json-toggle summary { cursor: pointer; }
   pre.json-pre {
     background: var(--bg);
@@ -712,6 +707,34 @@
     margin: 10px 0 0;
   }
 
+  /* API Snippet Modal */
+  dialog.api-dialog {
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 18px 20px;
+    max-width: 640px;
+    width: calc(100% - 32px);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  }
+  dialog.api-dialog::backdrop { background: rgba(12, 11, 9, 0.72); }
+  .api-dialog h3 { margin: 0 0 6px; font-size: 16px; }
+  .api-dialog p { margin: 0 0 12px; font-size: 13.5px; color: var(--muted); }
+  .api-dialog pre {
+    margin: 0 0 14px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    overflow-x: auto;
+    white-space: pre;
+    line-height: 1.45;
+  }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
   /* Footer */
   .footer-note {
     max-width: var(--maxw);
@@ -720,44 +743,42 @@
     text-align: center;
     font-size: 12.5px;
     color: var(--faint);
-    padding: 6px 24px 18px;
+    padding: 6px 24px 16px;
   }
 
   /* Responsive */
-  @media (max-width: 960px) {
-    .layout {
-      grid-template-columns: minmax(0, 1fr);
-      padding: 16px 16px 16px;
-    }
-    .topbar-inner { padding: 11px 16px; }
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: minmax(0, 1fr); padding: 14px 16px; }
+    .topbar-inner { padding: 10px 16px; }
     .speed-card { margin-top: 0; }
-    .output-box { max-height: 360px; }
+    .chat-thread { max-height: 420px; }
     .spec-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .field.wide { grid-column: span 1; }
   }
   @media (max-width: 600px) {
-    .layout { padding: 12px 12px 14px; gap: 12px; }
-    .card, .workspace-card { padding: 14px 15px; }
+    .layout { padding: 10px 12px 12px; gap: 12px; }
+    .card, .workspace-card { padding: 13px 14px; }
     .topbar-inner { padding: 10px 12px; }
     .brand-sep { display: none; }
     .stats-grid, .stats-grid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .control-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
-    .output-box { padding: 14px; font-size: 15.5px; }
+    .msg-row { max-width: 95%; }
+    .action-left, .action-right { width: 100%; }
+    .action-right { justify-content: flex-end; }
+    .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .spec-fields { grid-template-columns: minmax(0, 1fr); }
-    .doc-table { font-size: 13.5px; }
-    .doc-table td { padding: 8px 4px; }
     .kv-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
     .kv-v { text-align: left; }
   }
 </style>
 </head>
 <body class="intro-open">
-  <!-- Welcome Curtain — slides smoothly upward on tap/click -->
+  <!-- Welcome Curtain -->
   <section class="intro-screen" id="introScreen" role="button" tabindex="0" aria-label="Open Nyrak workspace">
     <div class="intro-inner">
       <div class="intro-rule"></div>
       <h1 class="intro-title">Nyrak</h1>
       <p class="intro-desc">
-        Run open AI models offline on your own computer. Adapts automatically to whatever hardware you have.
+        Chat with open AI models offline on your own computer. Adapts automatically to whatever hardware you have.
       </p>
       <div class="intro-facts">
         <span><strong id="introTier">Detecting…</strong></span>
@@ -784,20 +805,21 @@
           <span class="simd-note" id="simdBadge">checking CPU…</span>
         </div>
         <div class="top-controls">
-          <label class="profile-label" for="profileSelect">Hardware profile</label>
+          <button class="btn sm" id="apiSnippetBtn" type="button">Copy API snippet</button>
+          <label class="profile-label" for="profileSelect">Hardware</label>
           <select id="profileSelect">
             <option value="live">This computer</option>
-            <option value="edge4">Edge · 4 GB · 2T (simulated)</option>
-            <option value="laptop8">Laptop · 8 GB · 4T (simulated)</option>
-            <option value="desktop32">Desktop · 32 GB · 12T (simulated)</option>
-            <option value="workstation128">Workstation · 128 GB · 32T (simulated)</option>
+            <option value="edge4">Edge · 4 GB · 2T (sim)</option>
+            <option value="laptop8">Laptop · 8 GB · 4T (sim)</option>
+            <option value="desktop32">Desktop · 32 GB · 12T (sim)</option>
+            <option value="workstation128">Workstation · 128 GB · 32T (sim)</option>
           </select>
         </div>
       </div>
     </header>
 
     <main class="layout">
-      <!-- Left sidebar: ordered by workflow (1. Pick model, 2. System fit, 3. Speed check) -->
+      <!-- Sidebar -->
       <aside class="sidebar">
         <section class="card">
           <div class="card-head">
@@ -838,86 +860,154 @@
             <button class="btn sm" id="autotuneBtn" type="button">Run check</button>
           </div>
           <div id="autotuneOut" class="placeholder" style="font-size: 13px">
-            Finds the fastest CPU thread count on this computer.
+            Tests how many CPU threads run fastest on this computer.
           </div>
         </section>
       </aside>
 
-      <!-- Right workspace: stretches to align flush with sidebar bottom -->
+      <!-- Workspace -->
       <section class="card workspace-card">
         <nav class="tabs" role="tablist">
-          <button class="tab active" data-tab="generate" type="button">Run</button>
+          <button class="tab active" data-tab="chat" type="button">Chat</button>
+          <button class="tab" data-tab="generate" type="button">Raw Completion</button>
           <button class="tab" data-tab="speculate" type="button">Two-model test</button>
           <button class="tab" data-tab="doctor" type="button">Memory report</button>
         </nav>
 
-        <!-- Run Tab -->
-        <div id="tab-generate" class="tab-panel">
-          <div class="stats-grid">
-            <div class="stat-cell">
-              <div class="stat-label">Model</div>
-              <div class="stat-val" id="statModel" title="Selected model">none</div>
-            </div>
-            <div class="stat-cell">
-              <div class="stat-label">Speed</div>
-              <div class="stat-val" id="statTps">—</div>
-            </div>
-            <div class="stat-cell">
-              <div class="stat-label">Memory</div>
-              <div class="stat-val" id="statWeights">—</div>
-            </div>
-            <div class="stat-cell">
-              <div class="stat-label">Output</div>
-              <div class="stat-val" id="statTokens">—</div>
-            </div>
+        <!-- Shared Compact Stat Strip (for Chat & Raw) -->
+        <div class="stats-grid" id="sharedStats">
+          <div class="stat-cell">
+            <div class="stat-label">Model</div>
+            <div class="stat-val" id="statModel" title="Selected model">none</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-label">Speed</div>
+            <div class="stat-val" id="statTps">—</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-label">Memory</div>
+            <div class="stat-val" id="statWeights">—</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-label">Output</div>
+            <div class="stat-val" id="statTokens">—</div>
+          </div>
+        </div>
+
+        <!-- Chat Tab (Default) -->
+        <div id="tab-chat" class="tab-panel">
+          <div class="chat-thread is-empty" id="chatThread">
+            <span class="placeholder">
+              Pick a model on the left and send a message below. History stays saved in this browser only.<br />
+              <span id="templateHint" style="font-size:12.5px">Active template: <strong>auto</strong></span>
+            </span>
           </div>
 
-          <div class="output-box is-empty" id="outputBox"><span class="placeholder">Pick a model on the left, write a prompt below, and click Run. Everything stays on your computer.</span></div>
+          <details class="sys-drawer" id="sysDrawer">
+            <summary>System prompt (optional)</summary>
+            <textarea id="systemPrompt" placeholder="e.g. Answer concisely and clearly."></textarea>
+          </details>
 
+          <div class="composer">
+            <div class="composer-head">
+              <label class="composer-label" for="chatInput">Message</label>
+              <span class="shortcut-hint">Enter to send · Shift + Enter for new line</span>
+            </div>
+            <textarea id="chatInput" placeholder="Ask anything offline…"></textarea>
+            <div class="action-bar">
+              <div class="action-left">
+                <button class="btn sm" id="regenBtn" type="button">Regenerate</button>
+                <button class="btn sm" id="clearChatBtn" type="button">Clear</button>
+                <details class="export-menu" id="exportMenu">
+                  <summary class="btn sm">Export</summary>
+                  <div class="export-popover">
+                    <button type="button" id="exportJsonBtn">Export JSON</button>
+                    <button type="button" id="exportMdBtn">Export Markdown</button>
+                  </div>
+                </details>
+              </div>
+              <div class="action-right">
+                <button class="btn danger hidden" id="chatStopBtn" type="button">Stop</button>
+                <button class="btn primary" id="sendBtn" type="button">Send</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Raw Completion Tab -->
+        <div id="tab-generate" class="tab-panel hidden">
+          <div class="output-box is-empty" id="outputBox">
+            <span class="placeholder">Raw text completion for base models (like Grison before chat tuning). Write a starting prompt and click Run.</span>
+          </div>
           <div class="composer">
             <div class="composer-head">
               <label class="composer-label" for="prompt">Prompt</label>
               <span class="shortcut-hint">Ctrl + Enter to run</span>
             </div>
             <textarea id="prompt" placeholder="Write a starting prompt…">Once upon a time</textarea>
-            <div class="controls-row">
-              <div class="control-fields">
-                <div class="field">
-                  <label for="chatMode">Format</label>
-                  <select id="chatMode">
-                    <option value="auto">Auto chat</option>
-                    <option value="raw">Raw text</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label for="maxTokens">Max tokens</label>
-                  <input id="maxTokens" type="number" min="1" max="512" value="128" />
-                </div>
-                <div class="field">
-                  <label for="temperature">Temp</label>
-                  <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
-                </div>
-                <div class="field">
-                  <label for="repeatPenalty">Repeat</label>
-                  <input id="repeatPenalty" type="number" min="1" max="2" step="0.05" value="1.1" />
-                </div>
-                <div class="field">
-                  <label for="threads">Threads</label>
-                  <input id="threads" type="number" min="1" max="32" value="1" />
-                </div>
-                <div class="field">
-                  <label for="seed">Seed</label>
-                  <input id="seed" type="number" min="1" value="42" />
-                </div>
+            <div class="action-bar">
+              <div class="action-left">
+                <button class="btn sm" id="clearRawBtn" type="button">Clear</button>
               </div>
-              <div class="control-actions">
-                <button class="btn" id="clearBtn" type="button">Clear</button>
-                <button class="btn hidden" id="stopBtn" type="button">Stop</button>
+              <div class="action-right">
+                <button class="btn danger hidden" id="rawStopBtn" type="button">Stop</button>
                 <button class="btn primary" id="genBtn" type="button">Run</button>
               </div>
             </div>
           </div>
         </div>
+
+        <!-- Shared Generation Settings (visible under Chat & Raw) -->
+        <details class="settings-drawer" id="settingsDrawer" open>
+          <summary>Generation settings</summary>
+          <div class="settings-grid">
+            <div class="field wide">
+              <label for="chatTemplate">Chat template</label>
+              <select id="chatTemplate">
+                <option value="auto">Auto (detect from model)</option>
+                <option value="raw">raw (no framing)</option>
+                <option value="chatml">chatml (Qwen / SmolLM)</option>
+                <option value="llama3">llama3 (Llama 3 / 3.2)</option>
+                <option value="zephyr">zephyr (TinyLlama)</option>
+                <option value="gemma">gemma (Gemma 2 / 3)</option>
+                <option value="phi3">phi3 (Phi-3 / Phi-4)</option>
+                <option value="grison">grison (Grison SFT)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ctxLen">Context (-c)</label>
+              <input id="ctxLen" type="number" min="64" max="32768" step="64" placeholder="auto" />
+            </div>
+            <div class="field">
+              <label for="maxTokens">Max tokens</label>
+              <input id="maxTokens" type="number" min="1" max="2048" value="256" />
+            </div>
+            <div class="field">
+              <label for="temperature">Temp</label>
+              <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
+            </div>
+            <div class="field">
+              <label for="topP">Top-P</label>
+              <input id="topP" type="number" min="0" max="1" step="0.05" value="0.9" />
+            </div>
+            <div class="field">
+              <label for="topK">Top-K</label>
+              <input id="topK" type="number" min="0" max="200" step="1" value="40" />
+            </div>
+            <div class="field">
+              <label for="repeatPenalty">Repeat</label>
+              <input id="repeatPenalty" type="number" min="1" max="2.5" step="0.05" value="1.1" />
+            </div>
+            <div class="field">
+              <label for="threads">Threads</label>
+              <input id="threads" type="number" min="1" max="64" value="1" />
+            </div>
+            <div class="field">
+              <label for="seed">Seed</label>
+              <input id="seed" type="number" min="1" value="42" />
+            </div>
+          </div>
+        </details>
 
         <!-- Speculative Tab -->
         <div id="tab-speculate" class="tab-panel hidden">
@@ -953,14 +1043,17 @@
               <div class="stat-val" id="specCalls">—</div>
             </div>
           </div>
-          <div class="output-box is-empty" id="specOutput"><span class="placeholder">Pick a small draft model and a main model sharing the same tokenizer. The output matches running the main model alone.</span></div>
+          <div class="output-box is-empty" id="specOutput">
+            <span class="placeholder">Pick a small draft model and a main model sharing the same tokenizer. The output matches running the main model alone.</span>
+          </div>
           <div class="composer">
             <div class="composer-head">
               <label class="composer-label" for="specPrompt">Prompt</label>
             </div>
             <textarea id="specPrompt">Once upon a time</textarea>
-            <div class="controls-row">
-              <div class="control-actions">
+            <div class="action-bar">
+              <div class="action-left"></div>
+              <div class="action-right">
                 <button class="btn primary" id="specBtn" type="button">Run comparison</button>
               </div>
             </div>
@@ -969,9 +1062,14 @@
 
         <!-- Doctor Tab -->
         <div id="tab-doctor" class="tab-panel hidden">
-          <div class="card-head" style="margin-bottom: 6px">
+          <div class="card-head" style="margin-bottom: 8px">
             <span id="docTitle" style="font-family: var(--mono); font-size: 15px; font-weight: 600">Select a model</span>
             <span class="tag" id="docVerdict">—</span>
+          </div>
+          <div class="doc-controls">
+            <label for="docCtxInput">Estimate for context (-c):</label>
+            <input id="docCtxInput" type="number" min="64" max="262144" step="64" placeholder="4096" />
+            <button class="btn sm" id="docRecalcBtn" type="button">Recalculate</button>
           </div>
           <table class="doc-table" id="docMetrics"></table>
           <ul class="rec-list" id="docRecs"></ul>
@@ -985,22 +1083,108 @@
     </main>
 
     <footer class="footer-note">
-      Runs locally on 127.0.0.1 · Pure Rust, zero external libraries, works offline.
+      Runs locally on <span id="footerHost">127.0.0.1</span> · OpenAI API at <code>/v1/chat/completions</code> · Pure Rust, zero external libraries.
     </footer>
   </div>
 
+  <!-- Copy API Snippet Dialog -->
+  <dialog class="api-dialog" id="apiDialog">
+    <h3>OpenAI-compatible API snippet</h3>
+    <p>Works from curl, Python, IDE plugins, or phone apps (use <code>--host 0.0.0.0 --api-key &lt;secret&gt;</code> for Wi-Fi access).</p>
+    <pre id="apiSnippetPre"></pre>
+    <div class="dialog-actions">
+      <button class="btn" id="apiCloseBtn" type="button">Close</button>
+      <button class="btn primary" id="apiCopyConfirmBtn" type="button">Copy snippet</button>
+    </div>
+  </dialog>
+
 <script>
 (() => {
+  const STORAGE_KEY = 'nyrak.studio.v1';
   const state = {
     profile: 'live',
+    activeTab: 'chat',
     models: [],
     selected: null,
+    messages: [],
     controller: null,
+    generating: false,
   };
 
   const $ = (id) => document.getElementById(id);
 
-  // Welcome curtain slide-up reveal
+  const escapeHtml = (s) => String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+  // Lightweight, XSS-safe markdown formatting for assistant bubbles (fenced code, inline code, bold).
+  const formatMessageHtml = (text) => {
+    const src = String(text || '');
+    const parts = src.split(/(```[\s\S]*?```)/g);
+    return parts.map((part) => {
+      if (part.startsWith('```') && part.endsWith('```') && part.length >= 6) {
+        let inner = part.slice(3, -3);
+        inner = inner.replace(/^[a-zA-Z0-9_+-]*\n/, '');
+        return `<pre><code>${escapeHtml(inner)}</code></pre>`;
+      }
+      let safe = escapeHtml(part);
+      safe = safe.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+      safe = safe.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+      return safe;
+    }).join('');
+  };
+
+  // localStorage persistence (safe fallback if storage disabled)
+  const loadSaved = () => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (Array.isArray(saved.messages)) {
+        state.messages = saved.messages
+          .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+          .slice(-200);
+      }
+      if (typeof saved.systemPrompt === 'string') $('systemPrompt').value = saved.systemPrompt;
+      if (saved.settings && typeof saved.settings === 'object') {
+        const s = saved.settings;
+        if (s.chatTemplate) $('chatTemplate').value = s.chatTemplate;
+        if (s.ctxLen !== undefined && s.ctxLen !== '') $('ctxLen').value = s.ctxLen;
+        if (s.maxTokens) $('maxTokens').value = s.maxTokens;
+        if (s.temperature !== undefined) $('temperature').value = s.temperature;
+        if (s.topP !== undefined) $('topP').value = s.topP;
+        if (s.topK !== undefined) $('topK').value = s.topK;
+        if (s.repeatPenalty !== undefined) $('repeatPenalty').value = s.repeatPenalty;
+        if (s.seed !== undefined) $('seed').value = s.seed;
+      }
+      if (typeof saved.selected === 'string') state.selected = saved.selected;
+    } catch {}
+  };
+
+  const persist = () => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        selected: state.selected,
+        systemPrompt: $('systemPrompt').value,
+        messages: state.messages.slice(-200),
+        settings: {
+          chatTemplate: $('chatTemplate').value,
+          ctxLen: $('ctxLen').value,
+          maxTokens: $('maxTokens').value,
+          temperature: $('temperature').value,
+          topP: $('topP').value,
+          topK: $('topK').value,
+          repeatPenalty: $('repeatPenalty').value,
+          seed: $('seed').value,
+        },
+      }));
+    } catch {}
+  };
+
+  // Welcome curtain
   const openWorkspace = () => {
     $('introScreen').classList.add('dismissed');
     $('appShell').classList.add('visible');
@@ -1013,17 +1197,12 @@
     document.body.classList.add('intro-open');
   };
   $('introScreen').addEventListener('click', openWorkspace);
-  $('enterBtn').addEventListener('click', (e) => {
-    e.stopPropagation();
-    openWorkspace();
-  });
+  $('enterBtn').addEventListener('click', (e) => { e.stopPropagation(); openWorkspace(); });
   $('introScreen').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      openWorkspace();
-    }
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openWorkspace(); }
   });
   $('homeBtn').addEventListener('click', showIntro);
+  $('footerHost').textContent = window.location.host || '127.0.0.1';
 
   const fmtBytes = (b) => {
     if (b == null) return '—';
@@ -1031,11 +1210,7 @@
     if (mib >= 1024) return (mib / 1024).toFixed(2) + ' GiB';
     return mib.toFixed(1) + ' MiB';
   };
-  const tagClass = (v) => {
-    if (v === 'FITS_COMFORTABLY') return 'ok';
-    if (v === 'TIGHT_FIT') return 'warn';
-    return 'err';
-  };
+  const tagClass = (v) => v === 'FITS_COMFORTABLY' ? 'ok' : v === 'TIGHT_FIT' ? 'warn' : 'err';
   const friendlyVerdict = (v) => {
     if (v === 'FITS_COMFORTABLY') return 'Fits';
     if (v === 'TIGHT_FIT') return 'Tight';
@@ -1045,16 +1220,131 @@
   };
   const friendlyTier = (t) => t.charAt(0) + t.slice(1).toLowerCase();
 
+  const currentModelInfo = () => state.models.find((m) => m.name === state.selected) || null;
+
+  const updateTemplateHint = () => {
+    const chosen = $('chatTemplate').value;
+    const m = currentModelInfo();
+    const detected = (m && m.detected_template) ? m.detected_template : 'raw';
+    const effective = chosen === 'auto' ? `auto (${detected})` : chosen;
+    const hint = $('templateHint');
+    if (hint) hint.innerHTML = `Active template: <strong>${escapeHtml(effective)}</strong>`;
+  };
+
+  const getGenSettings = () => {
+    const ctxRaw = $('ctxLen').value.trim();
+    const out = {
+      max_tokens: Number($('maxTokens').value) || 256,
+      temperature: Number($('temperature').value),
+      top_p: Number($('topP').value),
+      top_k: Number($('topK').value),
+      repeat_penalty: Number($('repeatPenalty').value) || 1.0,
+      threads: Number($('threads').value) || 1,
+      seed: Number($('seed').value) || 42,
+    };
+    if (Number.isNaN(out.temperature)) out.temperature = 0.7;
+    if (Number.isNaN(out.top_p)) out.top_p = 0.9;
+    if (Number.isNaN(out.top_k)) out.top_k = 40;
+    if (ctxRaw !== '' && Number(ctxRaw) > 0) out.ctx = Number(ctxRaw);
+    return out;
+  };
+
+  const setBusy = (busy) => {
+    state.generating = busy;
+    $('sendBtn').disabled = busy;
+    $('genBtn').disabled = busy;
+    $('regenBtn').disabled = busy || !state.messages.some((m) => m.role === 'user');
+    $('specBtn').disabled = busy;
+    $('chatStopBtn').classList.toggle('hidden', !busy);
+    $('rawStopBtn').classList.toggle('hidden', !busy);
+  };
+
+  // Tabs
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
+      state.activeTab = btn.dataset.tab;
       document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
-      ['generate', 'speculate', 'doctor'].forEach((name) => {
-        $('tab-' + name).classList.toggle('hidden', name !== btn.dataset.tab);
+      ['chat', 'generate', 'speculate', 'doctor'].forEach((name) => {
+        $('tab-' + name).classList.toggle('hidden', name !== state.activeTab);
       });
-      if (btn.dataset.tab === 'doctor') renderDoctor();
+      const showShared = state.activeTab === 'chat' || state.activeTab === 'generate';
+      $('sharedStats').classList.toggle('hidden', !showShared);
+      $('settingsDrawer').classList.toggle('hidden', !showShared);
+      if (state.activeTab === 'doctor') renderDoctor();
     });
   });
+
+  // Render Chat Thread
+  const renderChat = () => {
+    const thread = $('chatThread');
+    thread.innerHTML = '';
+    if (!state.messages.length) {
+      thread.classList.add('is-empty');
+      thread.innerHTML = `
+        <span class="placeholder">
+          Pick a model on the left and send a message below. History stays saved in this browser only.<br />
+          <span id="templateHint" style="font-size:12.5px">Active template: <strong>auto</strong></span>
+        </span>`;
+      updateTemplateHint();
+      setBusy(state.generating);
+      return;
+    }
+    thread.classList.remove('is-empty');
+    state.messages.forEach((msg, idx) => {
+      const row = document.createElement('div');
+      row.className = `msg-row ${msg.role}`;
+
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      const who = document.createElement('span');
+      who.textContent = msg.role === 'user' ? 'You' : (msg.model || state.selected || 'Assistant');
+      meta.appendChild(who);
+
+      if (msg.stats) {
+        const st = document.createElement('span');
+        st.textContent = msg.stats;
+        meta.appendChild(st);
+      }
+      if (msg.role === 'assistant' && msg.content) {
+        const cp = document.createElement('button');
+        cp.type = 'button';
+        cp.className = 'msg-copy';
+        cp.textContent = 'Copy';
+        cp.addEventListener('click', () => copyText(msg.content, cp, 'Copy'));
+        meta.appendChild(cp);
+      }
+
+      const bubble = document.createElement('div');
+      bubble.className = 'msg-bubble';
+      bubble.id = `msg-bubble-${idx}`;
+      if (msg.role === 'assistant') {
+        bubble.innerHTML = msg.content ? formatMessageHtml(msg.content) : '<span style="color:var(--faint)">…</span>';
+      } else {
+        bubble.textContent = msg.content;
+      }
+
+      row.append(meta, bubble);
+      thread.appendChild(row);
+    });
+    thread.scrollTop = thread.scrollHeight;
+    setBusy(state.generating);
+  };
+
+  const copyText = async (text, btn, idleLabel) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (btn) {
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = idleLabel; }, 1200);
+      }
+    } catch {
+      if (btn) {
+        btn.textContent = 'Select & copy';
+        setTimeout(() => { btn.textContent = idleLabel; }, 1600);
+      }
+    }
+  };
 
   async function loadHardware() {
     const res = await fetch(`/api/hardware?profile=${encodeURIComponent(state.profile)}`);
@@ -1090,8 +1380,10 @@
     }
   }
 
-  async function loadModels() {
-    const res = await fetch(`/api/models?profile=${encodeURIComponent(state.profile)}`);
+  async function loadModels(ctxOverride) {
+    const params = new URLSearchParams({ profile: state.profile });
+    if (ctxOverride && Number(ctxOverride) > 0) params.set('ctx', String(Number(ctxOverride)));
+    const res = await fetch(`/api/models?${params.toString()}`);
     const data = await res.json();
     state.models = data.models || [];
     const list = $('modelList');
@@ -1118,15 +1410,16 @@
     for (const m of state.models) {
       const v = m.report ? m.report.verdict : 'ERROR';
       const arch = m.report ? m.report.architecture : 'invalid';
+      const tpl = m.detected_template || 'raw';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'model-item' + (m.name === state.selected ? ' active' : '');
       btn.innerHTML = `
         <div class="model-top">
-          <span class="model-name" title="${m.name}">${m.name}</span>
+          <span class="model-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span>
           <span class="tag ${tagClass(v)}">${friendlyVerdict(v)}</span>
         </div>
-        <div class="model-meta">${arch} · ${fmtBytes(m.file_bytes)}</div>
+        <div class="model-meta">${escapeHtml(arch)} · ${fmtBytes(m.file_bytes)} · ${escapeHtml(tpl)}</div>
       `;
       btn.addEventListener('click', () => {
         state.selected = m.name;
@@ -1134,7 +1427,9 @@
         $('statModel').title = m.name;
         document.querySelectorAll('.model-item').forEach((el) => el.classList.remove('active'));
         btn.classList.add('active');
+        updateTemplateHint();
         renderDoctor();
+        persist();
       });
       list.appendChild(btn);
 
@@ -1148,35 +1443,40 @@
 
     $('statModel').textContent = state.selected;
     $('statModel').title = state.selected;
+    updateTemplateHint();
     renderDoctor();
   }
 
   function renderDoctor() {
-    const m = state.models.find((x) => x.name === state.selected);
+    const m = currentModelInfo();
     if (!m || !m.report) {
       $('docTitle').textContent = m ? m.name : 'Select a model';
       $('docVerdict').textContent = m && m.error ? 'Error' : '—';
       $('docVerdict').className = 'tag err';
       $('docMetrics').innerHTML = '';
-      $('docRecs').innerHTML = m && m.error ? `<li>${m.error}</li>` : '';
+      $('docRecs').innerHTML = m && m.error ? `<li>${escapeHtml(m.error)}</li>` : '';
       $('docJson').textContent = '{}';
       return;
     }
     const r = m.report;
+    const evalCtx = r.eval_ctx ?? r.context_len;
+    const trainedCtx = r.trained_ctx ?? r.context_len;
     $('docTitle').textContent = m.name;
     $('docVerdict').textContent = friendlyVerdict(r.verdict);
     $('docVerdict').className = 'tag ' + tagClass(r.verdict);
     $('docMetrics').innerHTML = `
-      <tr><td>Architecture</td><td>${r.architecture}</td></tr>
+      <tr><td>Architecture</td><td>${escapeHtml(r.architecture)}</td></tr>
+      <tr><td>Detected chat template</td><td>${escapeHtml(m.detected_template || 'raw')}</td></tr>
       <tr><td>Tensors</td><td>${r.tensor_count}</td></tr>
-      <tr><td>Context length</td><td>${r.context_len} tokens</td></tr>
+      <tr><td>Eval context (-c)</td><td>${evalCtx} tokens</td></tr>
+      <tr><td>Trained context</td><td>${trainedCtx} tokens</td></tr>
       <tr><td>Weights on disk</td><td>${fmtBytes(r.file_weight_bytes)}</td></tr>
       <tr><td>Weights in memory</td><td>${fmtBytes(r.weight_bytes)}</td></tr>
-      <tr><td>KV cache (full context)</td><td>${fmtBytes(r.kv_cache_bytes)}</td></tr>
+      <tr><td>KV cache (at eval ctx)</td><td>${fmtBytes(r.kv_cache_bytes)}</td></tr>
       <tr><td>Safety margin</td><td>${fmtBytes(r.overhead_bytes)}</td></tr>
       <tr><td>Estimated total RAM</td><td>${fmtBytes(r.total_estimated_bytes)}</td></tr>
     `;
-    $('docRecs').innerHTML = (r.recommendations || []).map((t) => `<li>${t}</li>`).join('');
+    $('docRecs').innerHTML = (r.recommendations || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('');
     $('docJson').textContent = JSON.stringify(r, null, 2);
   }
 
@@ -1215,8 +1515,151 @@
     }
   }
 
+  const stopGeneration = () => {
+    fetch('/api/stop', { method: 'POST' }).catch(() => {});
+    if (state.controller) state.controller.abort();
+  };
+  $('chatStopBtn').addEventListener('click', stopGeneration);
+  $('rawStopBtn').addEventListener('click', stopGeneration);
+
+  const runChatTurn = async () => {
+    if (!state.selected || state.generating) return;
+    const apiMessages = [];
+    const sys = $('systemPrompt').value.trim();
+    if (sys) apiMessages.push({ role: 'system', content: sys });
+    state.messages.forEach((m) => {
+      if (m.role === 'user' || m.role === 'assistant') {
+        apiMessages.push({ role: m.role, content: m.content });
+      }
+    });
+    if (!apiMessages.some((m) => m.role === 'user')) return;
+
+    const assistantMsg = { role: 'assistant', content: '', model: state.selected, stats: '' };
+    state.messages.push(assistantMsg);
+    const assistantIdx = state.messages.length - 1;
+    renderChat();
+    setBusy(true);
+    $('statTps').textContent = 'running…';
+
+    const bubble = $(`msg-bubble-${assistantIdx}`);
+    const thread = $('chatThread');
+
+    try {
+      await streamSse('/api/chat', {
+        model: state.selected,
+        messages: apiMessages,
+        template: $('chatTemplate').value,
+        ...getGenSettings(),
+      }, (ev, data) => {
+        if (ev === 'meta') {
+          $('statWeights').textContent = fmtBytes(data.weight_bytes);
+        } else if (ev === 'token') {
+          assistantMsg.content += data.text;
+          if (bubble) bubble.innerHTML = formatMessageHtml(assistantMsg.content);
+          thread.scrollTop = thread.scrollHeight;
+        } else if (ev === 'done') {
+          const tg = data.tg_tokens_per_sec ?? data.tokens_per_sec;
+          const pp = data.pp_tokens_per_sec ?? 0;
+          $('statTps').textContent = pp > 0 ? `${tg} tg · ${pp} pp` : `${tg} tok/s`;
+          $('statTokens').textContent = `${data.generated_tokens} tok · ${data.elapsed_secs.toFixed(2)}s`;
+          assistantMsg.stats = `${tg} tok/s${data.stopped ? ' · stopped' : ''}`;
+        } else if (ev === 'error') {
+          assistantMsg.content += `\n[error: ${data.error}]`;
+          if (bubble) bubble.innerHTML = formatMessageHtml(assistantMsg.content);
+        }
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        assistantMsg.stats = assistantMsg.stats || 'stopped';
+        $('statTps').textContent = 'stopped';
+      } else {
+        assistantMsg.content += (assistantMsg.content ? '\n' : '') + `[error: ${err.message}]`;
+        $('statTps').textContent = 'error';
+      }
+    } finally {
+      state.controller = null;
+      setBusy(false);
+      renderChat();
+      persist();
+    }
+  };
+
+  const sendChat = () => {
+    const text = $('chatInput').value.trim();
+    if (!text || state.generating) return;
+    if (!state.selected) {
+      alert('Add a .gguf model to the models folder and select it on the left first.');
+      return;
+    }
+    state.messages.push({ role: 'user', content: text });
+    $('chatInput').value = '';
+    persist();
+    runChatTurn();
+  };
+
+  $('sendBtn').addEventListener('click', sendChat);
+  $('chatInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendChat();
+    }
+  });
+
+  $('regenBtn').addEventListener('click', () => {
+    if (state.generating) return;
+    while (state.messages.length && state.messages[state.messages.length - 1].role === 'assistant') {
+      state.messages.pop();
+    }
+    if (!state.messages.some((m) => m.role === 'user')) return;
+    persist();
+    runChatTurn();
+  });
+
+  $('clearChatBtn').addEventListener('click', () => {
+    if (state.generating) stopGeneration();
+    state.messages = [];
+    $('statTps').textContent = '—';
+    $('statTokens').textContent = '—';
+    renderChat();
+    persist();
+  });
+
+  const downloadFile = (filename, content, mime) => {
+    const blob = new Blob([content], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+  };
+
+  $('exportJsonBtn').addEventListener('click', () => {
+    const payload = {
+      model: state.selected,
+      template: $('chatTemplate').value,
+      system_prompt: $('systemPrompt').value,
+      exported_at: new Date().toISOString(),
+      messages: state.messages.map((m) => ({ role: m.role, content: m.content })),
+    };
+    downloadFile('nyrak-chat.json', JSON.stringify(payload, null, 2), 'application/json');
+    $('exportMenu').open = false;
+  });
+
+  $('exportMdBtn').addEventListener('click', () => {
+    let md = `# Nyrak Chat\n\n- **Model:** ${state.selected || 'none'}\n- **Template:** ${$('chatTemplate').value}\n`;
+    const sys = $('systemPrompt').value.trim();
+    if (sys) md += `\n## System\n\n${sys}\n`;
+    state.messages.forEach((m) => {
+      md += `\n## ${m.role === 'user' ? 'User' : 'Assistant'}\n\n${m.content}\n`;
+    });
+    downloadFile('nyrak-chat.md', md, 'text/markdown');
+    $('exportMenu').open = false;
+  });
+
+  // Raw Completion Tab
   $('genBtn').addEventListener('click', async () => {
-    if (!state.selected) return;
+    if (!state.selected || state.generating) return;
     const prompt = $('prompt').value;
     if (!prompt.trim()) return;
 
@@ -1230,21 +1673,15 @@
     gSpan.className = 'output-gen';
     out.append(pSpan, gSpan);
 
-    $('genBtn').disabled = true;
-    $('stopBtn').classList.remove('hidden');
+    setBusy(true);
     $('statTps').textContent = 'running…';
 
     try {
-      const chatFmt = $('chatMode').value;
       await streamSse('/api/generate', {
         model: state.selected,
         prompt,
-        template: chatFmt,
-        max_tokens: Number($('maxTokens').value) || 128,
-        temperature: Number($('temperature').value),
-        repeat_penalty: Number($('repeatPenalty').value) || 1.0,
-        threads: Number($('threads').value) || 1,
-        seed: Number($('seed').value) || 42,
+        template: 'raw',
+        ...getGenSettings(),
       }, (ev, data) => {
         if (ev === 'meta') {
           $('statWeights').textContent = fmtBytes(data.weight_bytes);
@@ -1261,35 +1698,28 @@
         }
       });
     } catch (err) {
-      if (err.name !== 'AbortError') {
-        gSpan.textContent += `\n[error: ${err.message}]`;
-      }
-      $('statTps').textContent = 'stopped';
+      if (err.name !== 'AbortError') gSpan.textContent += `\n[error: ${err.message}]`;
+      $('statTps').textContent = err.name === 'AbortError' ? 'stopped' : 'error';
     } finally {
-      $('genBtn').disabled = false;
-      $('stopBtn').classList.add('hidden');
       state.controller = null;
+      setBusy(false);
     }
   });
 
-  $('stopBtn').addEventListener('click', () => {
-    fetch('/api/stop', { method: 'POST' }).catch(() => {});
-    if (state.controller) state.controller.abort();
-  });
-
-  $('clearBtn').addEventListener('click', () => {
+  $('clearRawBtn').addEventListener('click', () => {
     const out = $('outputBox');
     out.classList.add('is-empty');
-    out.innerHTML = '<span class="placeholder">Cleared. Write a new prompt below and click Run.</span>';
+    out.innerHTML = '<span class="placeholder">Cleared. Write a starting prompt below and click Run.</span>';
     $('statTps').textContent = '—';
     $('statTokens').textContent = '—';
   });
 
+  // Speculative Tab
   $('specBtn').addEventListener('click', async () => {
     const draft = $('draftSelect').value;
     const target = $('targetSelect').value;
     const prompt = $('specPrompt').value;
-    if (!draft || !target || !prompt.trim()) return;
+    if (!draft || !target || !prompt.trim() || state.generating) return;
 
     const out = $('specOutput');
     out.classList.remove('is-empty');
@@ -1301,7 +1731,7 @@
     gSpan.className = 'output-gen';
     out.append(pSpan, gSpan);
 
-    $('specBtn').disabled = true;
+    setBusy(true);
     $('specAccept').textContent = 'running…';
     try {
       await streamSse('/api/speculate', {
@@ -1325,10 +1755,12 @@
     } catch (err) {
       gSpan.textContent += `\n[error: ${err.message}]`;
     } finally {
-      $('specBtn').disabled = false;
+      state.controller = null;
+      setBusy(false);
     }
   });
 
+  // Autotune
   $('autotuneBtn').addEventListener('click', async () => {
     $('autotuneBtn').disabled = true;
     $('autotuneOut').textContent = 'Measuring…';
@@ -1354,25 +1786,57 @@
     }
   });
 
+  // API Snippet Dialog
+  const buildApiSnippet = () => {
+    const model = state.selected || 'your-model.gguf';
+    const origin = window.location.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : 'http://127.0.0.1:8787';
+    const tpl = $('chatTemplate').value;
+    const body = {
+      model,
+      messages: [{ role: 'user', content: 'Hello from Nyrak!' }],
+      template: tpl,
+      stream: true,
+      max_tokens: Number($('maxTokens').value) || 256,
+    };
+    return `curl -N ${origin}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(body, null, 2)}'`;
+  };
+  $('apiSnippetBtn').addEventListener('click', () => {
+    const snip = buildApiSnippet();
+    $('apiSnippetPre').textContent = snip;
+    copyText(snip, $('apiSnippetBtn'), 'Copy API snippet');
+    if (typeof $('apiDialog').showModal === 'function') $('apiDialog').showModal();
+  });
+  $('apiCloseBtn').addEventListener('click', () => $('apiDialog').close());
+  $('apiCopyConfirmBtn').addEventListener('click', () => {
+    copyText($('apiSnippetPre').textContent, $('apiCopyConfirmBtn'), 'Copy snippet');
+  });
+
+  // Persist settings on change
+  ['chatTemplate', 'ctxLen', 'maxTokens', 'temperature', 'topP', 'topK', 'repeatPenalty', 'seed', 'systemPrompt']
+    .forEach((id) => {
+      $(id).addEventListener('change', () => {
+        if (id === 'chatTemplate') updateTemplateHint();
+        persist();
+      });
+    });
+
   $('profileSelect').addEventListener('change', async (e) => {
     state.profile = e.target.value;
     await loadHardware();
-    await loadModels();
+    await loadModels($('docCtxInput').value);
   });
-  $('refreshBtn').addEventListener('click', loadModels);
-  $('copyJsonBtn').addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText($('docJson').textContent);
-      $('copyJsonBtn').textContent = 'Copied';
-      setTimeout(() => { $('copyJsonBtn').textContent = 'Copy JSON'; }, 1200);
-    } catch {}
-  });
+  $('refreshBtn').addEventListener('click', () => loadModels($('docCtxInput').value));
+  $('docRecalcBtn').addEventListener('click', () => loadModels($('docCtxInput').value));
+  $('copyJsonBtn').addEventListener('click', () => copyText($('docJson').textContent, $('copyJsonBtn'), 'Copy JSON'));
   $('prompt').addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !$('genBtn').disabled) {
-      $('genBtn').click();
-    }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !$('genBtn').disabled) $('genBtn').click();
   });
 
+  // Init
+  loadSaved();
+  renderChat();
   (async () => {
     await loadHardware();
     await loadModels();

@@ -18,8 +18,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const STUDIO_HTML: &str = include_str!("ui.html");
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -61,12 +62,36 @@ struct CachedModel {
     stop_ids: Vec<usize>,
 }
 
-struct ServerState {
+struct SharedConfig {
     models_dir: PathBuf,
     api_key: Option<String>,
     default_ctx_cap: Option<usize>,
     cancel_flag: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+}
+
+struct ServerState {
     cached: Option<CachedModel>,
+}
+
+struct BusyGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl BusyGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 /// Validates that `filename` resolves strictly to a `.gguf` file inside `models_dir`
@@ -177,20 +202,25 @@ pub fn serve_studio_configured(opts: ServerOptions) -> Result<()> {
     }
     println!("  Keep this window open while using Nyrak. Press Ctrl+C to stop.\n");
 
-    let mut state = ServerState {
+    let cfg = Arc::new(SharedConfig {
         models_dir: opts.models_dir,
         api_key: opts.api_key,
         default_ctx_cap: opts.max_context_len,
         cancel_flag: Arc::new(AtomicBool::new(false)),
-        cached: None,
-    };
+        busy: Arc::new(AtomicBool::new(false)),
+    });
+    let state = Arc::new(Mutex::new(ServerState { cached: None }));
 
     for stream in listener.incoming() {
         match stream {
             Ok(conn) => {
-                if let Err(err) = handle_connection(conn, &mut state) {
-                    eprintln!("[nyrak ui] connection error: {err}");
-                }
+                let cfg_c = Arc::clone(&cfg);
+                let state_c = Arc::clone(&state);
+                thread::spawn(move || {
+                    if let Err(err) = handle_connection(conn, &cfg_c, &state_c) {
+                        eprintln!("[nyrak ui] connection error: {err}");
+                    }
+                });
             }
             Err(err) => eprintln!("[nyrak ui] accept error: {err}"),
         }
@@ -227,7 +257,13 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
+fn handle_connection(
+    stream: TcpStream,
+    cfg: &Arc<SharedConfig>,
+    state: &Arc<Mutex<ServerState>>,
+) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
 
@@ -283,7 +319,7 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
     let qparams = parse_query(query);
 
     if (path.starts_with("/api/") || path.starts_with("/v1/")) && path != "/api/health" {
-        if let Some(expected_key) = &state.api_key {
+        if let Some(expected_key) = &cfg.api_key {
             let ok = auth_header
                 .as_deref()
                 .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
@@ -304,8 +340,9 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
             STUDIO_HTML.as_bytes(),
         ),
         ("GET", "/api/health") => {
+            let busy = cfg.busy.load(Ordering::Acquire);
             let payload = format!(
-                "{{\"status\":\"ok\",\"version\":\"{}\",\"simd\":\"{}\"}}",
+                "{{\"status\":\"ok\",\"version\":\"{}\",\"simd\":\"{}\",\"busy\":{busy}}}",
                 env!("CARGO_PKG_VERSION"),
                 escape_json(active_simd_name())
             );
@@ -324,13 +361,18 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
                 .get("profile")
                 .map(|s| HostProfile::from_key(s))
                 .unwrap_or(HostProfile::Live);
+            let ctx_cap = qparams
+                .get("ctx")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .or(cfg.default_ctx_cap);
             let host = profile.host_info();
-            let payload = list_models_json(&state.models_dir, host)?;
+            let payload = list_models_json(&cfg.models_dir, host, ctx_cap)?;
             write_json(&mut writer, 200, "OK", &payload)
         }
         ("GET", "/v1/models") => {
             let mut paths = Vec::new();
-            collect_gguf_files(&state.models_dir, &state.models_dir, 0, &mut paths);
+            collect_gguf_files(&cfg.models_dir, &cfg.models_dir, 0, &mut paths);
             paths.sort_by(|a, b| a.0.cmp(&b.0));
             let items: Vec<String> = paths
                 .into_iter()
@@ -349,12 +391,50 @@ fn handle_connection(stream: TcpStream, state: &mut ServerState) -> Result<()> {
             write_json(&mut writer, 200, "OK", &payload)
         }
         ("POST", "/api/stop") => {
-            state.cancel_flag.store(true, Ordering::Relaxed);
+            cfg.cancel_flag.store(true, Ordering::Release);
             write_json(&mut writer, 200, "OK", r#"{"status":"stopping"}"#)
         }
-        ("POST", "/api/generate") => handle_generate(&mut writer, state, &body),
-        ("POST", "/api/speculate") => handle_speculate(&mut writer, state, &body),
-        ("POST", "/v1/chat/completions") => handle_openai_chat(&mut writer, state, &body),
+        ("POST", "/api/generate") => {
+            let Some(_guard) = BusyGuard::try_acquire(&cfg.busy) else {
+                return write_json(&mut writer, 409, "Conflict", r#"{"error":"generation already running; click Stop first"}"#);
+            };
+            let mut guard = state.lock().map_err(|_| NyrakError::InvalidData {
+                context: "server_state",
+                message: "internal server lock poisoned".to_string(),
+            })?;
+            handle_generate(&mut writer, cfg, &mut guard, &body)
+        }
+        ("POST", "/api/chat") => {
+            let Some(_guard) = BusyGuard::try_acquire(&cfg.busy) else {
+                return write_json(&mut writer, 409, "Conflict", r#"{"error":"generation already running; click Stop first"}"#);
+            };
+            let mut guard = state.lock().map_err(|_| NyrakError::InvalidData {
+                context: "server_state",
+                message: "internal server lock poisoned".to_string(),
+            })?;
+            handle_chat(&mut writer, cfg, &mut guard, &body)
+        }
+        ("POST", "/api/speculate") => {
+            let Some(_guard) = BusyGuard::try_acquire(&cfg.busy) else {
+                return write_json(&mut writer, 409, "Conflict", r#"{"error":"generation already running; click Stop first"}"#);
+            };
+            handle_speculate(&mut writer, cfg, &body)
+        }
+        ("POST", "/v1/chat/completions") => {
+            let Some(_guard) = BusyGuard::try_acquire(&cfg.busy) else {
+                return write_json(
+                    &mut writer,
+                    409,
+                    "Conflict",
+                    r#"{"error":{"message":"engine busy; try again or call /api/stop"}}"#,
+                );
+            };
+            let mut guard = state.lock().map_err(|_| NyrakError::InvalidData {
+                context: "server_state",
+                message: "internal server lock poisoned".to_string(),
+            })?;
+            handle_openai_chat(&mut writer, cfg, &mut guard, &body)
+        }
         ("GET", "/favicon.ico") => write_response(&mut writer, 204, "No Content", "text/plain", &[]),
         _ => write_json(&mut writer, 404, "Not Found", r#"{"error":"route not found"}"#),
     }
@@ -382,7 +462,7 @@ fn collect_gguf_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(Stri
     }
 }
 
-fn list_models_json(models_dir: &Path, host: HostInfo) -> Result<String> {
+fn list_models_json(models_dir: &Path, host: HostInfo, ctx_cap: Option<usize>) -> Result<String> {
     let mut entries = Vec::new();
     let mut paths = Vec::new();
     collect_gguf_files(models_dir, models_dir, 0, &mut paths);
@@ -392,16 +472,22 @@ fn list_models_json(models_dir: &Path, host: HostInfo) -> Result<String> {
         let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         match GgufFile::load_header(&path) {
             Ok(header) => {
-                let report = PreflightReport::analyze(&header, host);
+                let report = PreflightReport::analyze_with_ctx(&header, host, ctx_cap);
+                let arch = header.architecture().unwrap_or("");
+                let tpl_meta = header
+                    .metadata
+                    .get("tokenizer.chat_template")
+                    .and_then(|v| v.as_str());
+                let detected_tpl = template_key(ChatTemplate::detect(tpl_meta, arch));
                 entries.push(format!(
-                    "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"error\":null,\"report\":{}}}",
+                    "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"detected_template\":\"{detected_tpl}\",\"error\":null,\"report\":{}}}",
                     escape_json(&name),
                     report.to_json()
                 ));
             }
             Err(err) => {
                 entries.push(format!(
-                    "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"error\":\"{}\",\"report\":null}}",
+                    "{{\"name\":\"{}\",\"file_bytes\":{file_bytes},\"detected_template\":\"raw\",\"error\":\"{}\",\"report\":null}}",
                     escape_json(&name),
                     escape_json(&err.to_string())
                 ));
@@ -411,19 +497,39 @@ fn list_models_json(models_dir: &Path, host: HostInfo) -> Result<String> {
     Ok(format!("{{\"models\":[{}]}}", entries.join(",")))
 }
 
+fn template_key(t: ChatTemplate) -> &'static str {
+    match t {
+        ChatTemplate::Raw => "raw",
+        ChatTemplate::ChatMl => "chatml",
+        ChatTemplate::Llama3 => "llama3",
+        ChatTemplate::Zephyr => "zephyr",
+        ChatTemplate::Gemma => "gemma",
+        ChatTemplate::Phi3 => "phi3",
+        ChatTemplate::Grison => "grison",
+    }
+}
+
+fn resolve_template(name: Option<&str>, detected: ChatTemplate) -> ChatTemplate {
+    match name {
+        Some("auto") | None => detected,
+        Some(n) => ChatTemplate::parse(n).unwrap_or(detected),
+    }
+}
+
 fn ensure_loaded<'a>(
+    cfg: &SharedConfig,
     state: &'a mut ServerState,
     filename: &str,
     threads: usize,
     ctx_cap: Option<usize>,
 ) -> Result<&'a mut CachedModel> {
-    let effective_ctx = ctx_cap.or(state.default_ctx_cap);
+    let effective_ctx = ctx_cap.or(cfg.default_ctx_cap);
     let needs_reload = match &state.cached {
         Some(c) => c.filename != filename || c.threads != threads || c.ctx_cap != effective_ctx,
         None => true,
     };
     if needs_reload {
-        let path = resolve_model_path(&state.models_dir, filename)?;
+        let path = resolve_model_path(&cfg.models_dir, filename)?;
         let gguf = GgufFile::load(&path)?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let arch = gguf.architecture().unwrap_or("");
@@ -448,7 +554,12 @@ fn ensure_loaded<'a>(
     Ok(state.cached.as_mut().expect("cached model just loaded"))
 }
 
-fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8]) -> Result<()> {
+fn handle_generate(
+    writer: &mut TcpStream,
+    cfg: &SharedConfig,
+    state: &mut ServerState,
+    body: &[u8],
+) -> Result<()> {
     let body_str = std::str::from_utf8(body).map_err(|_| NyrakError::InvalidData {
         context: "handle_generate",
         message: "request body is not valid UTF-8".to_string(),
@@ -497,10 +608,10 @@ fn handle_generate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8])
         .get("ctx")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0);
-    let cancel_flag = Arc::clone(&state.cancel_flag);
-    cancel_flag.store(false, Ordering::Relaxed);
+    let cancel_flag = Arc::clone(&cfg.cancel_flag);
+    cancel_flag.store(false, Ordering::Release);
 
-    let cached = match ensure_loaded(state, filename, threads, ctx_cap) {
+    let cached = match ensure_loaded(cfg, state, filename, threads, ctx_cap) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("{{\"error\":\"{}\"}}", escape_json(&err.to_string()));
@@ -672,7 +783,176 @@ pub fn parse_chat_messages_json(input: &str) -> Vec<ChatMessage> {
     out
 }
 
-fn handle_openai_chat(writer: &mut TcpStream, state: &mut ServerState, body: &[u8]) -> Result<()> {
+fn handle_chat(
+    writer: &mut TcpStream,
+    cfg: &SharedConfig,
+    state: &mut ServerState,
+    body: &[u8],
+) -> Result<()> {
+    let body_str = std::str::from_utf8(body).map_err(|_| NyrakError::InvalidData {
+        context: "handle_chat",
+        message: "request body is not valid UTF-8".to_string(),
+    })?;
+    let fields = parse_flat_json(body_str);
+    let messages = parse_chat_messages_json(body_str);
+    let Some(filename) = fields.get("model").filter(|s| !s.is_empty()) else {
+        return write_json(writer, 400, "Bad Request", r#"{"error":"missing model field"}"#);
+    };
+    if messages.is_empty() {
+        return write_json(
+            writer,
+            400,
+            "Bad Request",
+            r#"{"error":"messages array is required and cannot be empty"}"#,
+        );
+    }
+
+    let max_tokens = fields
+        .get("max_tokens")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        .clamp(1, MAX_TOKENS_CAP);
+    let temperature = fields
+        .get("temperature")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.7)
+        .clamp(0.0, 2.0);
+    let top_k = fields
+        .get("top_k")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(40);
+    let top_p = fields
+        .get("top_p")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.9)
+        .clamp(0.0, 1.0);
+    let repeat_penalty = fields
+        .get("repeat_penalty")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(1.1)
+        .clamp(1.0, 2.5);
+    let min_p = fields
+        .get("min_p")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let seed = fields
+        .get("seed")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(42);
+    let host_threads = HostInfo::detect().logical_threads.max(1);
+    let threads = fields
+        .get("threads")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| AdaptationPlan::compute(HostProfile::Live, active_simd_name()).recommended_threads)
+        .clamp(1, host_threads);
+    let ctx_cap = fields
+        .get("ctx")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0);
+
+    let cancel_flag = Arc::clone(&cfg.cancel_flag);
+    cancel_flag.store(false, Ordering::Release);
+
+    let cached = match ensure_loaded(cfg, state, filename, threads, ctx_cap) {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("{{\"error\":\"{}\"}}", escape_json(&err.to_string()));
+            return write_json(writer, 400, "Bad Request", &msg);
+        }
+    };
+
+    let chosen_tpl = resolve_template(fields.get("template").map(|s| s.as_str()), cached.chat_template);
+    let formatted_prompt = chosen_tpl.format_messages(&messages);
+    let prompt_tokens = cached
+        .tokenizer
+        .encode(&formatted_prompt, cached.tokenizer.bos_id.is_some());
+    let ctx_len = cached.model.config().context_len;
+    if prompt_tokens.len() > ctx_len {
+        let msg = format!(
+            "{{\"error\":\"conversation ({} tokens) exceeds context length ({ctx_len}). Clear chat or raise Context (-c).\"}}",
+            prompt_tokens.len()
+        );
+        return write_json(writer, 400, "Bad Request", &msg);
+    }
+
+    let mut sampler = Sampler::new(SamplerConfig {
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        repeat_penalty,
+        seed,
+        ..SamplerConfig::default()
+    });
+    let weights_bytes = cached.model.weights_byte_size();
+    let arch = cached.model.arch_name();
+
+    write_sse_headers(writer)?;
+    let _ = write_sse_event(
+        writer,
+        "meta",
+        &format!(
+            "{{\"arch\":\"{}\",\"template\":\"{}\",\"weight_bytes\":{weights_bytes},\"threads\":{threads},\"ctx_len\":{ctx_len},\"prompt_tokens\":{}}}",
+            escape_json(arch),
+            template_key(chosen_tpl),
+            prompt_tokens.len()
+        ),
+    );
+
+    let mut client_gone = false;
+    let res = generate_tokens_with_control(
+        &mut cached.model,
+        &mut sampler,
+        &prompt_tokens,
+        max_tokens,
+        &cached.stop_ids,
+        Some(&cancel_flag),
+        |tok| {
+            if client_gone {
+                return;
+            }
+            let piece = cached.tokenizer.decode_token(tok);
+            let data = format!("{{\"text\":\"{}\"}}", escape_json(&piece));
+            if write_sse_event(writer, "token", &data).is_err() {
+                client_gone = true;
+                cancel_flag.store(true, Ordering::Release);
+            }
+        },
+    );
+
+    let stopped = cancel_flag.load(Ordering::Acquire);
+    match res {
+        Ok((_, stats)) => {
+            let done = format!(
+                "{{\"prompt_tokens\":{},\"generated_tokens\":{},\"prefill_secs\":{:.6},\"decode_secs\":{:.6},\"elapsed_secs\":{:.6},\"pp_tokens_per_sec\":{:.2},\"tg_tokens_per_sec\":{:.2},\"tokens_per_sec\":{:.2},\"weight_bytes\":{weights_bytes},\"ctx_len\":{ctx_len},\"stopped\":{stopped},\"template\":\"{}\",\"arch\":\"{}\"}}",
+                stats.prompt_tokens,
+                stats.generated_tokens,
+                stats.prefill_secs,
+                stats.decode_secs,
+                stats.elapsed_secs,
+                stats.prefill_tokens_per_sec(),
+                stats.decode_tokens_per_sec(),
+                stats.decode_tokens_per_sec(),
+                template_key(chosen_tpl),
+                escape_json(arch)
+            );
+            let _ = write_sse_event(writer, "done", &done);
+        }
+        Err(err) => {
+            let e = format!("{{\"error\":\"{}\"}}", escape_json(&err.to_string()));
+            let _ = write_sse_event(writer, "error", &e);
+        }
+    }
+    Ok(())
+}
+
+fn handle_openai_chat(
+    writer: &mut TcpStream,
+    cfg: &SharedConfig,
+    state: &mut ServerState,
+    body: &[u8],
+) -> Result<()> {
     let body_str = std::str::from_utf8(body).map_err(|_| NyrakError::InvalidData {
         context: "handle_openai_chat",
         message: "request body is not valid UTF-8".to_string(),
@@ -692,7 +972,7 @@ fn handle_openai_chat(writer: &mut TcpStream, state: &mut ServerState, body: &[u
         Some(m) => m.clone(),
         None => {
             let mut paths = Vec::new();
-            collect_gguf_files(&state.models_dir, &state.models_dir, 0, &mut paths);
+            collect_gguf_files(&cfg.models_dir, &cfg.models_dir, 0, &mut paths);
             paths.sort_by(|a, b| a.0.cmp(&b.0));
             match paths.first() {
                 Some((n, _)) => n.clone(),
@@ -735,14 +1015,22 @@ fn handle_openai_chat(writer: &mut TcpStream, state: &mut ServerState, body: &[u
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or_else(|| AdaptationPlan::compute(HostProfile::Live, active_simd_name()).recommended_threads)
         .clamp(1, host_threads);
+    let top_k = fields
+        .get("top_k")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(40);
+    let seed = fields
+        .get("seed")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(42);
     let ctx_cap = fields
         .get("ctx")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0);
-    let cancel_flag = Arc::clone(&state.cancel_flag);
-    cancel_flag.store(false, Ordering::Relaxed);
+    let cancel_flag = Arc::clone(&cfg.cancel_flag);
+    cancel_flag.store(false, Ordering::Release);
 
-    let cached = match ensure_loaded(state, &model_name, threads, ctx_cap) {
+    let cached = match ensure_loaded(cfg, state, &model_name, threads, ctx_cap) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("{{\"error\":{{\"message\":\"{}\"}}}}", escape_json(&err.to_string()));
@@ -750,14 +1038,17 @@ fn handle_openai_chat(writer: &mut TcpStream, state: &mut ServerState, body: &[u
         }
     };
 
-    let prompt = cached.chat_template.format_messages(&messages);
+    let chosen_tpl = resolve_template(fields.get("template").map(|s| s.as_str()), cached.chat_template);
+    let prompt = chosen_tpl.format_messages(&messages);
     let prompt_tokens = cached
         .tokenizer
         .encode(&prompt, cached.tokenizer.bos_id.is_some());
     let mut sampler = Sampler::new(SamplerConfig {
         temperature,
+        top_k,
         top_p,
         repeat_penalty,
+        seed,
         ..SamplerConfig::default()
     });
 
@@ -825,7 +1116,7 @@ fn handle_openai_chat(writer: &mut TcpStream, state: &mut ServerState, body: &[u
     }
 }
 
-fn handle_speculate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8]) -> Result<()> {
+fn handle_speculate(writer: &mut TcpStream, cfg: &SharedConfig, body: &[u8]) -> Result<()> {
     let body_str = std::str::from_utf8(body).map_err(|_| NyrakError::InvalidData {
         context: "handle_speculate",
         message: "request body is not valid UTF-8".to_string(),
@@ -860,7 +1151,7 @@ fn handle_speculate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8]
         .unwrap_or(1)
         .clamp(1, host_threads);
 
-    let draft_path = match resolve_model_path(&state.models_dir, draft_name) {
+    let draft_path = match resolve_model_path(&cfg.models_dir, draft_name) {
         Ok(p) => p,
         Err(e) => {
             return write_json(
@@ -871,7 +1162,7 @@ fn handle_speculate(writer: &mut TcpStream, state: &mut ServerState, body: &[u8]
             )
         }
     };
-    let target_path = match resolve_model_path(&state.models_dir, target_name) {
+    let target_path = match resolve_model_path(&cfg.models_dir, target_name) {
         Ok(p) => p,
         Err(e) => {
             return write_json(
@@ -1081,6 +1372,30 @@ pub fn parse_flat_json(input: &str) -> HashMap<String, String> {
                 i = next_v;
             } else {
                 break;
+            }
+        } else if chars[i] == '[' || chars[i] == '{' {
+            // Skip nested JSON arrays/objects cleanly so trailing top-level keys are still parsed.
+            let open = chars[i];
+            let close = if open == '[' { ']' } else { '}' };
+            let mut depth = 0usize;
+            while i < n {
+                if chars[i] == '"' {
+                    if let Some((_, next)) = read_json_string(&chars, i) {
+                        i = next;
+                        continue;
+                    }
+                    break;
+                }
+                if chars[i] == open {
+                    depth += 1;
+                } else if chars[i] == close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
             }
         } else {
             let start = i;

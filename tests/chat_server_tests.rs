@@ -1,4 +1,4 @@
-use nyrak::server::{parse_chat_messages_json, resolve_model_path};
+use nyrak::server::{parse_chat_messages_json, parse_flat_json, resolve_model_path};
 use nyrak::{
     generate_tokens_with_control, Architecture, ChatRole, CpuBackend, LlamaLayerWeights,
     LlamaModel, LlamaWeights, ModelConfig, Sampler, SamplerConfig, Tokenizer, WeightMatrix,
@@ -112,4 +112,19 @@ fn parse_chat_messages_json_handles_multiturn_openai_payload() {
     assert_eq!(msgs[1].content, "Hello \"Nyrak\"\nHow are you?");
     assert_eq!(msgs[2].role, ChatRole::Assistant);
     assert_eq!(msgs[2].content, "Great!");
+}
+
+#[test]
+fn parse_flat_json_skips_nested_messages_and_reads_trailing_params() {
+    let raw = r#"{"model":"qwen.gguf","messages":[{"role":"user","content":"a, {b}, [c]"}],"template":"grison","ctx":1024,"max_tokens":128,"temperature":0.3,"top_p":0.85,"top_k":20,"repeat_penalty":1.15,"stream":true}"#;
+    let map = parse_flat_json(raw);
+    assert_eq!(map.get("model").map(|s| s.as_str()), Some("qwen.gguf"));
+    assert_eq!(map.get("template").map(|s| s.as_str()), Some("grison"));
+    assert_eq!(map.get("ctx").map(|s| s.as_str()), Some("1024"));
+    assert_eq!(map.get("max_tokens").map(|s| s.as_str()), Some("128"));
+    assert_eq!(map.get("temperature").map(|s| s.as_str()), Some("0.3"));
+    assert_eq!(map.get("top_p").map(|s| s.as_str()), Some("0.85"));
+    assert_eq!(map.get("top_k").map(|s| s.as_str()), Some("20"));
+    assert_eq!(map.get("repeat_penalty").map(|s| s.as_str()), Some("1.15"));
+    assert_eq!(map.get("stream").map(|s| s.as_str()), Some("true"));
 }
