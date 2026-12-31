@@ -1,8 +1,8 @@
 use nyrak::doctor::escape_json;
 use nyrak::{
     generate_speculative, generate_tokens_with_control, load_model_auto_with_ctx, Backend,
-    ChatMessage, ChatTemplate, CpuBackend, GgufFile, HostInfo, LoadedModel, Model, PreflightReport,
-    Q4_0Matrix, Q8_0Matrix, RopeMode, Sampler, SamplerConfig, Tokenizer,
+    ChatMessage, ChatTemplate, CpuBackend, GgufFile, HostInfo, KvCacheType, LoadedModel, Model,
+    PreflightReport, Q4_0Matrix, Q8_0Matrix, RopeMode, Sampler, SamplerConfig, Tokenizer,
 };
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -15,11 +15,11 @@ fn print_usage() {
          Usage:\n\
          \tnyrak info                                     Print runtime & host hardware info\n\
          \tnyrak inspect <model.gguf>                     Inspect a GGUF model file\n\
-         \tnyrak doctor <model.gguf> [--json]             Preflight RAM/architecture fit check\n\
+         \tnyrak doctor <model.gguf> [-c N] [--json]      Preflight RAM/architecture fit check\n\
          \tnyrak run <model.gguf> -p \"prompt\" [options]   Run streaming CPU inference\n\
          \tnyrak speculate <draft> <target> -p \"prompt\"   Exact greedy speculative decoding\n\
          \tnyrak chat <model.gguf> [options]              Interactive prompt loop (loads once)\n\
-         \tnyrak ui [--port 8787] [--models ./models] [--open]  Launch offline web UI\n\
+         \tnyrak ui [--port 8787] [--host 127.0.0.1] [--api-key K] [-c N] [--models ./models] [--open]\n\
          \tnyrak autotune                                 Find optimal thread count for this CPU\n\
          \tnyrak bench                                    Run local CPU micro-benchmarks\n\
          \tnyrak help                                     Show this message\n\
@@ -27,9 +27,15 @@ fn print_usage() {
          Run/Chat options:\n\
          \t-p, --prompt <text>    Input prompt (required for `run`)\n\
          \t-n, --max-tokens <N>   Max tokens to generate (default: 64)\n\
+         \t-c, --ctx <N>          Runtime context length cap\n\
+         \t--kv-type <T>          KV cache precision: f32 | f16 | q8_0 (default: f32)\n\
+         \t--chat                 Wrap prompt in detected chat template\n\
+         \t--template <name>      auto|raw|chatml|llama3|zephyr|gemma|phi3|grison\n\
          \t--temp <F>             Temperature; 0 = greedy (default: 0.0)\n\
          \t--top-k <K>            Top-k cutoff (default: 40)\n\
          \t--top-p <P>            Nucleus sampling cutoff (default: 0.9)\n\
+         \t--min-p <P>            Min-p sampling cutoff (default: 0.0)\n\
+         \t--repeat-penalty <F>   Repetition penalty (default: 1.0)\n\
          \t--seed <U64>           RNG seed (default: 42)\n\
          \t--threads <N>          Worker thread count (default: 1)\n\
          \t--rope <mode>          interleaved | neox (auto-detected if omitted)\n\
@@ -220,6 +226,7 @@ struct RunArgs {
     rope_mode: Option<RopeMode>,
     threads: usize,
     ctx_cap: Option<usize>,
+    kv_type: KvCacheType,
     chat_mode: bool,
     template: Option<String>,
     as_json: bool,
@@ -237,6 +244,7 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
     let mut rope_mode = None;
     let mut threads = 1usize;
     let mut ctx_cap = None;
+    let mut kv_type = KvCacheType::F32;
     let mut chat_mode = false;
     let mut template = None;
     let mut as_json = false;
@@ -377,6 +385,18 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
                     std::process::exit(1);
                 }
             }
+            "--kv-type" => {
+                if let Some(v) = args.get(i + 1) {
+                    kv_type = KvCacheType::parse(v).unwrap_or_else(|| {
+                        eprintln!("invalid --kv-type '{v}' (use f32 | f16 | q8_0)");
+                        std::process::exit(1);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("missing value for --kv-type");
+                    std::process::exit(1);
+                }
+            }
             "--chat" => {
                 chat_mode = true;
                 i += 1;
@@ -415,6 +435,7 @@ fn parse_run_args(args: &[String], require_prompt: bool) -> RunArgs {
         rope_mode,
         threads,
         ctx_cap,
+        kv_type,
         chat_mode,
         template,
         as_json,
@@ -438,11 +459,11 @@ fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokeniz
     let chat_template = match opts.template.as_deref() {
         Some("auto") | None => ChatTemplate::detect(tpl_meta, arch),
         Some(name) => ChatTemplate::parse(name).unwrap_or_else(|| {
-            eprintln!("invalid --template '{name}' (use auto|raw|chatml|llama3|zephyr|gemma|phi3)");
+            eprintln!("invalid --template '{name}' (use auto|raw|chatml|llama3|zephyr|gemma|phi3|grison)");
             std::process::exit(1);
         }),
     };
-    let model = load_model_auto_with_ctx(
+    let mut model = load_model_auto_with_ctx(
         &gguf,
         CpuBackend::new(opts.threads),
         opts.rope_mode,
@@ -452,6 +473,7 @@ fn load_model_and_tokenizer(opts: &RunArgs) -> (LoadedModel<CpuBackend>, Tokeniz
         eprintln!("failed to load model: {err}");
         std::process::exit(1);
     });
+    model.set_kv_type(opts.kv_type);
     (model, tokenizer, chat_template)
 }
 

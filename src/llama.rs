@@ -1,6 +1,7 @@
 use crate::backend::{Backend, PreQuantQ8};
 use crate::error::{NyrakError, Result};
 use crate::gguf::{GgmlType, GgufFile};
+use crate::kv_cache::{KvCacheType, LayerKvCache};
 use crate::model::{Architecture, Model, ModelConfig};
 use crate::quant::{Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Matrix};
 
@@ -156,6 +157,73 @@ impl WeightMatrix {
     #[inline]
     pub fn is_quantized(&self) -> bool {
         !matches!(self, Self::F32 { .. })
+    }
+
+    /// Computes `y_batch[b, r] = dot(W[r], x_batch[b])` reusing each weight row across `b_len` tokens.
+    ///
+    /// Keeps each weight row hot in L1/L2 cache during prompt prefill (`b_len`x fewer DRAM reads).
+    pub fn matbatch_preq<B: Backend>(
+        &self,
+        backend: &B,
+        x_batch: &[f32],
+        x_q8_batch: &[PreQuantQ8],
+        b_len: usize,
+        y_batch: &mut [f32],
+    ) -> Result<()> {
+        let rows = self.rows();
+        let cols = self.cols();
+        if b_len == 0 {
+            return Ok(());
+        }
+        if x_batch.len() != b_len * cols || y_batch.len() != b_len * rows {
+            return Err(NyrakError::ShapeMismatch {
+                context: "WeightMatrix::matbatch_preq",
+                expected: format!("x_batch {}, y_batch {}", b_len * cols, b_len * rows),
+                got: format!("x_batch {}, y_batch {}", x_batch.len(), y_batch.len()),
+            });
+        }
+        let use_q8 = self.is_quantized() && cols % 32 == 0 && x_q8_batch.len() == b_len;
+        if self.is_quantized() && !use_q8 {
+            for b in 0..b_len {
+                self.matvec(
+                    backend,
+                    &x_batch[b * cols..(b + 1) * cols],
+                    &mut y_batch[b * rows..(b + 1) * rows],
+                )?;
+            }
+            return Ok(());
+        }
+
+        let r_chunk = 8usize;
+        let n_tasks = (rows + r_chunk - 1) / r_chunk;
+        let y_ptr = y_batch.as_mut_ptr() as usize;
+        backend.parallel_dispatch(n_tasks, &|task| {
+            let r0 = task * r_chunk;
+            let r1 = (r0 + r_chunk).min(rows);
+            for r in r0..r1 {
+                for b in 0..b_len {
+                    let val = match self {
+                        Self::F32 { data, .. } => {
+                            let row = &data[r * cols..(r + 1) * cols];
+                            let xb = &x_batch[b * cols..(b + 1) * cols];
+                            crate::backend::simd::dot_f32_fast(row, xb)
+                        }
+                        Self::Q4_0(m) => {
+                            m.dot_row_preq(r, &x_q8_batch[b].blocks, &x_q8_batch[b].sums)
+                        }
+                        Self::Q8_0(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
+                        Self::Q4K(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
+                        Self::Q6K(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
+                    };
+                    // SAFETY: tasks own disjoint row ranges `r0..r1`, so index `b * rows + r` is unique.
+                    unsafe {
+                        let p = (y_ptr as *mut f32).add(b * rows + r);
+                        *p = val;
+                    }
+                }
+            }
+        });
+        Ok(())
     }
 
     #[inline]
@@ -362,8 +430,8 @@ struct LlamaState {
     moe_logits: Vec<f32>,
     scores: Vec<f32>,
     xb_q8: PreQuantQ8,
-    k_cache: Vec<Vec<f32>>,
-    v_cache: Vec<Vec<f32>>,
+    kv_cache: Vec<LayerKvCache>,
+    kv_type: KvCacheType,
     /// Precomputed RoPE cos/sin table for `[context_len, rope_dim / 2]` (global theta).
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
@@ -376,10 +444,10 @@ impl LlamaState {
         rope_dim: usize,
         max_moe_ffn: usize,
         max_experts: usize,
+        kv_type: KvCacheType,
     ) -> Self {
         let q_dim = cfg.num_heads * head_dim;
         let kv_dim = cfg.num_kv_heads * head_dim;
-        let kv_cap = cfg.context_len * kv_dim;
         let half = rope_dim / 2;
         let mut rope_cos = Vec::with_capacity(cfg.context_len * half);
         let mut rope_sin = Vec::with_capacity(cfg.context_len * half);
@@ -392,6 +460,9 @@ impl LlamaState {
                 rope_sin.push(s);
             }
         }
+        let kv_cache = (0..cfg.num_layers)
+            .map(|_| LayerKvCache::new(kv_type, cfg.context_len, cfg.num_kv_heads, head_dim))
+            .collect();
         Self {
             x: vec![0.0; cfg.hidden_dim],
             xb: vec![0.0; cfg.hidden_dim],
@@ -408,11 +479,25 @@ impl LlamaState {
             moe_logits: vec![0.0; max_experts],
             scores: vec![0.0; cfg.context_len],
             xb_q8: PreQuantQ8::default(),
-            k_cache: vec![vec![0.0; kv_cap]; cfg.num_layers],
-            v_cache: vec![vec![0.0; kv_cap]; cfg.num_layers],
+            kv_cache,
+            kv_type,
             rope_cos,
             rope_sin,
         }
+    }
+
+    fn set_kv_type(&mut self, cfg: &ModelConfig, head_dim: usize, kv_type: KvCacheType) {
+        if self.kv_type == kv_type {
+            return;
+        }
+        self.kv_type = kv_type;
+        self.kv_cache = (0..cfg.num_layers)
+            .map(|_| LayerKvCache::new(kv_type, cfg.context_len, cfg.num_kv_heads, head_dim))
+            .collect();
+    }
+
+    fn kv_cache_bytes(&self) -> usize {
+        self.kv_cache.iter().map(|c| c.byte_size()).sum()
     }
 
     fn reset(&mut self) {
@@ -526,72 +611,6 @@ pub(crate) fn apply_rope_with_dim(
                     head[i] = x0 * cos - x1 * sin;
                     head[i + half] = x0 * sin + x1 * cos;
                 }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Causal grouped-query attention supporting custom scale, softcapping, and sliding-window attention.
-#[allow(clippy::too_many_arguments)]
-fn causal_attention_extended(
-    q: &[f32],
-    k_cache: &[f32],
-    v_cache: &[f32],
-    seq_len: usize,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    scale: f32,
-    softcap: Option<f32>,
-    sliding_window: Option<usize>,
-    scores: &mut [f32],
-    out: &mut [f32],
-) -> Result<()> {
-    let kv_dim = num_kv_heads * head_dim;
-    let kv_group = num_heads / num_kv_heads;
-    let start_pos = match sliding_window {
-        Some(w) if w > 0 && seq_len > w => seq_len - w,
-        _ => 0,
-    };
-
-    for h in 0..num_heads {
-        let q_head = &q[h * head_dim..(h + 1) * head_dim];
-        let kv_h = h / kv_group;
-        let mut max_score = f32::NEG_INFINITY;
-        for t in start_pos..seq_len {
-            let k_head = &k_cache[t * kv_dim + kv_h * head_dim..t * kv_dim + (kv_h + 1) * head_dim];
-            let mut dot = 0.0f32;
-            for i in 0..head_dim {
-                dot += q_head[i] * k_head[i];
-            }
-            let mut s = dot * scale;
-            if let Some(cap) = softcap {
-                s = cap * (s / cap).tanh();
-            }
-            scores[t] = s;
-            if s > max_score {
-                max_score = s;
-            }
-        }
-        let mut sum = 0.0f32;
-        for s in &mut scores[start_pos..seq_len] {
-            let e = (*s - max_score).exp();
-            *s = e;
-            sum += e;
-        }
-        let inv_sum = 1.0 / sum;
-        for s in &mut scores[start_pos..seq_len] {
-            *s *= inv_sum;
-        }
-
-        let out_head = &mut out[h * head_dim..(h + 1) * head_dim];
-        out_head.fill(0.0);
-        for t in start_pos..seq_len {
-            let p = scores[t];
-            let v_head = &v_cache[t * kv_dim + kv_h * head_dim..t * kv_dim + (kv_h + 1) * head_dim];
-            for i in 0..head_dim {
-                out_head[i] += p * v_head[i];
             }
         }
     }
@@ -901,7 +920,14 @@ impl<B: Backend> LlamaModel<B> {
         }
 
         let rope_dim = options.rope_dim.unwrap_or(head_dim);
-        let state = LlamaState::new(&config, head_dim, rope_dim, max_moe_ffn, max_experts);
+        let state = LlamaState::new(
+            &config,
+            head_dim,
+            rope_dim,
+            max_moe_ffn,
+            max_experts,
+            KvCacheType::F32,
+        );
         Ok(Self {
             config,
             weights,
@@ -914,6 +940,24 @@ impl<B: Backend> LlamaModel<B> {
 
     pub fn set_rope_mode(&mut self, mode: RopeMode) {
         self.rope_mode = mode;
+    }
+
+    /// Reconfigures KV cache precision (`F32`, `F16`, or `Q8_0`), freeing the old buffer immediately.
+    pub fn set_kv_type(&mut self, kv_type: KvCacheType) {
+        let head_dim = self.options.head_dim.unwrap_or_else(|| self.config.head_dim());
+        self.state.set_kv_type(&self.config, head_dim, kv_type);
+    }
+
+    /// Current KV cache precision.
+    #[inline]
+    pub fn kv_type(&self) -> KvCacheType {
+        self.state.kv_type
+    }
+
+    /// Exact allocated byte size of all layers' KV caches.
+    #[inline]
+    pub fn kv_cache_bytes(&self) -> usize {
+        self.state.kv_cache_bytes()
     }
 
     /// Returns total RAM footprint of loaded model weights in bytes.
@@ -1297,7 +1341,6 @@ impl<B: Backend> Model for LlamaModel<B> {
         let ffn_dim = self.config.ffn_dim;
         let head_dim = self.options.head_dim.unwrap_or_else(|| self.config.head_dim());
         let rope_dim = self.options.rope_dim.unwrap_or(head_dim);
-        let kv_dim = self.config.num_kv_heads * head_dim;
         let attn_scale = self.options.attn_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
         let seq_len = pos + 1;
 
@@ -1417,42 +1460,47 @@ impl<B: Backend> Model for LlamaModel<B> {
                 apply_rope_cached(&mut self.state.k, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
             }
 
-            let cache_offset = pos * kv_dim;
-            self.state.k_cache[layer_idx][cache_offset..cache_offset + kv_dim]
-                .copy_from_slice(&self.state.k);
-            self.state.v_cache[layer_idx][cache_offset..cache_offset + kv_dim]
-                .copy_from_slice(&self.state.v);
+            self.state.kv_cache[layer_idx].store(pos, &self.state.k, &self.state.v)?;
 
             if self.options.attn_scale.is_none()
                 && self.options.attn_softcap.is_none()
                 && ex.sliding_window.is_none()
             {
-                self.backend.causal_attention_step(
-                    &self.state.q,
-                    &self.state.k_cache[layer_idx],
-                    &self.state.v_cache[layer_idx],
-                    seq_len,
-                    self.config.num_heads,
-                    self.config.num_kv_heads,
-                    head_dim,
-                    &mut self.state.scores,
-                    &mut self.state.attn_out,
-                )?;
+                if let Some((kc, vc)) = self.state.kv_cache[layer_idx].as_f32_slices() {
+                    self.backend.causal_attention_step(
+                        &self.state.q,
+                        kc,
+                        vc,
+                        seq_len,
+                        self.config.num_heads,
+                        self.config.num_kv_heads,
+                        head_dim,
+                        &mut self.state.scores,
+                        &mut self.state.attn_out,
+                    )?;
+                } else {
+                    self.state.kv_cache[layer_idx].causal_attention(
+                        &self.state.q,
+                        seq_len,
+                        self.config.num_heads,
+                        attn_scale,
+                        None,
+                        None,
+                        &mut self.state.scores,
+                        &mut self.state.attn_out,
+                    );
+                }
             } else {
-                causal_attention_extended(
+                self.state.kv_cache[layer_idx].causal_attention(
                     &self.state.q,
-                    &self.state.k_cache[layer_idx],
-                    &self.state.v_cache[layer_idx],
                     seq_len,
                     self.config.num_heads,
-                    self.config.num_kv_heads,
-                    head_dim,
                     attn_scale,
                     self.options.attn_softcap,
                     ex.sliding_window,
                     &mut self.state.scores,
                     &mut self.state.attn_out,
-                )?;
+                );
             }
 
             layer.wo.matvec(&self.backend, &self.state.attn_out, &mut self.state.xb2)?;
@@ -1552,6 +1600,304 @@ impl<B: Backend> Model for LlamaModel<B> {
             softcap_in_place(out_logits, cap);
         }
 
+        Ok(())
+    }
+
+    fn forward_prefill(&mut self, tokens: &[usize], out_logits: &mut [f32]) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            return self.forward_token_with_logits(tokens[0], 0, true, out_logits);
+        }
+        if n > self.config.context_len {
+            return Err(NyrakError::OutOfBounds {
+                context: "LlamaModel::forward_prefill",
+                index: n,
+                len: self.config.context_len,
+            });
+        }
+        if out_logits.len() != self.config.vocab_size {
+            return Err(NyrakError::ShapeMismatch {
+                context: "LlamaModel::forward_prefill",
+                expected: format!("out_logits len {}", self.config.vocab_size),
+                got: format!("out_logits len {}", out_logits.len()),
+            });
+        }
+
+        const PREFILL_CHUNK: usize = 16;
+        let dim = self.config.hidden_dim;
+        let ffn_dim = self.config.ffn_dim;
+        let head_dim = self.options.head_dim.unwrap_or_else(|| self.config.head_dim());
+        let rope_dim = self.options.rope_dim.unwrap_or(head_dim);
+        let q_dim = self.config.num_heads * head_dim;
+        let kv_dim = self.config.num_kv_heads * head_dim;
+        let attn_scale = self.options.attn_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
+
+        let max_b = n.min(PREFILL_CHUNK);
+        let mut x_batch = vec![0.0f32; max_b * dim];
+        let mut xb_batch = vec![0.0f32; max_b * dim];
+        let mut xb2_batch = vec![0.0f32; max_b * dim];
+        let mut q_batch = vec![0.0f32; max_b * q_dim];
+        let mut k_batch = vec![0.0f32; max_b * kv_dim];
+        let mut v_batch = vec![0.0f32; max_b * kv_dim];
+        let mut attn_batch = vec![0.0f32; max_b * q_dim];
+        let mut hb_batch = vec![0.0f32; max_b * ffn_dim];
+        let mut hb2_batch = vec![0.0f32; max_b * ffn_dim];
+        let mut x_q8_batch: Vec<PreQuantQ8> = (0..max_b).map(|_| PreQuantQ8::default()).collect();
+        let mut norm_tmp = vec![0.0f32; head_dim.max(dim)];
+
+        let mut base = 0usize;
+        while base < n {
+            let b_len = (n - base).min(PREFILL_CHUNK);
+            let x_b = &mut x_batch[..b_len * dim];
+            let xb_b = &mut xb_batch[..b_len * dim];
+            let xb2_b = &mut xb2_batch[..b_len * dim];
+            let q_b = &mut q_batch[..b_len * q_dim];
+            let k_b = &mut k_batch[..b_len * kv_dim];
+            let v_b = &mut v_batch[..b_len * kv_dim];
+            let attn_b = &mut attn_batch[..b_len * q_dim];
+            let hb_b = &mut hb_batch[..b_len * ffn_dim];
+            let hb2_b = &mut hb2_batch[..b_len * ffn_dim];
+            let q8_b = &mut x_q8_batch[..b_len];
+
+            for b in 0..b_len {
+                let row = &mut x_b[b * dim..(b + 1) * dim];
+                self.weights.token_emb.embedding_lookup(&self.backend, tokens[base + b], row)?;
+                if self.options.emb_scale != 1.0 {
+                    let s = self.options.emb_scale;
+                    for v in row.iter_mut() {
+                        *v *= s;
+                    }
+                }
+            }
+
+            for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
+                let ex = &layer.extras;
+                for b in 0..b_len {
+                    self.backend.rmsnorm(
+                        &x_b[b * dim..(b + 1) * dim],
+                        &layer.attn_norm,
+                        self.config.norm_eps,
+                        &mut xb_b[b * dim..(b + 1) * dim],
+                    )?;
+                }
+                if dim % 32 == 0
+                    && (layer.wq.is_quantized() || layer.wk.is_quantized() || layer.wv.is_quantized())
+                {
+                    for b in 0..b_len {
+                        self.backend
+                            .quantize_q8(&xb_b[b * dim..(b + 1) * dim], &mut q8_b[b])?;
+                    }
+                }
+
+                layer.wq.matbatch_preq(&self.backend, xb_b, q8_b, b_len, q_b)?;
+                layer.wk.matbatch_preq(&self.backend, xb_b, q8_b, b_len, k_b)?;
+                layer.wv.matbatch_preq(&self.backend, xb_b, q8_b, b_len, v_b)?;
+
+                for b in 0..b_len {
+                    let pos = base + b;
+                    let q_s = &mut q_b[b * q_dim..(b + 1) * q_dim];
+                    let k_s = &mut k_b[b * kv_dim..(b + 1) * kv_dim];
+                    let v_s = &mut v_b[b * kv_dim..(b + 1) * kv_dim];
+                    let a_s = &mut attn_b[b * q_dim..(b + 1) * q_dim];
+
+                    if let Some(bias) = &ex.q_bias {
+                        for (q, &bv) in q_s.iter_mut().zip(bias.iter()) {
+                            *q += bv;
+                        }
+                    }
+                    if let Some(bias) = &ex.k_bias {
+                        for (k, &bv) in k_s.iter_mut().zip(bias.iter()) {
+                            *k += bv;
+                        }
+                    }
+                    if let Some(bias) = &ex.v_bias {
+                        for (v, &bv) in v_s.iter_mut().zip(bias.iter()) {
+                            *v += bv;
+                        }
+                    }
+                    if let Some(qn) = &ex.q_norm {
+                        let tmp = &mut norm_tmp[..head_dim];
+                        for head in q_s.chunks_exact_mut(head_dim) {
+                            self.backend.rmsnorm(head, qn, self.config.norm_eps, tmp)?;
+                            head.copy_from_slice(tmp);
+                        }
+                    }
+                    if let Some(kn) = &ex.k_norm {
+                        let tmp = &mut norm_tmp[..head_dim];
+                        for head in k_s.chunks_exact_mut(head_dim) {
+                            self.backend.rmsnorm(head, kn, self.config.norm_eps, tmp)?;
+                            head.copy_from_slice(tmp);
+                        }
+                    }
+                    if let Some(local_theta) = ex.rope_theta {
+                        apply_rope_with_dim(q_s, pos, head_dim, rope_dim, local_theta, self.rope_mode)?;
+                        apply_rope_with_dim(k_s, pos, head_dim, rope_dim, local_theta, self.rope_mode)?;
+                    } else {
+                        let half = rope_dim / 2;
+                        let off = pos * half;
+                        let cos_row = &self.state.rope_cos[off..off + half];
+                        let sin_row = &self.state.rope_sin[off..off + half];
+                        apply_rope_cached(q_s, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
+                        apply_rope_cached(k_s, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
+                    }
+
+                    self.state.kv_cache[layer_idx].store(pos, k_s, v_s)?;
+
+                    let seq_len = pos + 1;
+                    if self.options.attn_scale.is_none()
+                        && self.options.attn_softcap.is_none()
+                        && ex.sliding_window.is_none()
+                    {
+                        if let Some((kc, vc)) = self.state.kv_cache[layer_idx].as_f32_slices() {
+                            self.backend.causal_attention_step(
+                                q_s,
+                                kc,
+                                vc,
+                                seq_len,
+                                self.config.num_heads,
+                                self.config.num_kv_heads,
+                                head_dim,
+                                &mut self.state.scores,
+                                a_s,
+                            )?;
+                        } else {
+                            self.state.kv_cache[layer_idx].causal_attention(
+                                q_s,
+                                seq_len,
+                                self.config.num_heads,
+                                attn_scale,
+                                None,
+                                None,
+                                &mut self.state.scores,
+                                a_s,
+                            );
+                        }
+                    } else {
+                        self.state.kv_cache[layer_idx].causal_attention(
+                            q_s,
+                            seq_len,
+                            self.config.num_heads,
+                            attn_scale,
+                            self.options.attn_softcap,
+                            ex.sliding_window,
+                            &mut self.state.scores,
+                            a_s,
+                        );
+                    }
+                }
+
+                if q_dim % 32 == 0 && layer.wo.is_quantized() {
+                    for b in 0..b_len {
+                        self.backend
+                            .quantize_q8(&attn_b[b * q_dim..(b + 1) * q_dim], &mut q8_b[b])?;
+                    }
+                }
+                layer.wo.matbatch_preq(&self.backend, attn_b, q8_b, b_len, xb2_b)?;
+
+                for b in 0..b_len {
+                    let o_s = &mut xb2_b[b * dim..(b + 1) * dim];
+                    if let Some(bias) = &ex.o_bias {
+                        for (o, &bv) in o_s.iter_mut().zip(bias.iter()) {
+                            *o += bv;
+                        }
+                    }
+                    if let Some(pan) = &ex.post_attn_norm {
+                        let tmp = &mut norm_tmp[..dim];
+                        self.backend.rmsnorm(o_s, pan, self.config.norm_eps, tmp)?;
+                        o_s.copy_from_slice(tmp);
+                    }
+                    let x_s = &mut x_b[b * dim..(b + 1) * dim];
+                    for i in 0..dim {
+                        x_s[i] += o_s[i];
+                    }
+                    self.backend.rmsnorm(
+                        x_s,
+                        &layer.ffn_norm,
+                        self.config.norm_eps,
+                        &mut xb_b[b * dim..(b + 1) * dim],
+                    )?;
+                }
+
+                if let Some(moe) = &ex.moe {
+                    for b in 0..b_len {
+                        run_moe_ffn(
+                            &self.backend,
+                            moe,
+                            self.options.ffn_activation,
+                            &xb_b[b * dim..(b + 1) * dim],
+                            &mut xb2_b[b * dim..(b + 1) * dim],
+                            &mut self.state.moe_gate,
+                            &mut self.state.moe_up,
+                            &mut self.state.moe_tmp,
+                            &mut self.state.moe_logits,
+                        )?;
+                    }
+                } else {
+                    if dim % 32 == 0
+                        && (layer.w_gate.is_quantized() || layer.w_up.is_quantized())
+                    {
+                        for b in 0..b_len {
+                            self.backend
+                                .quantize_q8(&xb_b[b * dim..(b + 1) * dim], &mut q8_b[b])?;
+                        }
+                    }
+                    layer.w_gate.matbatch_preq(&self.backend, xb_b, q8_b, b_len, hb_b)?;
+                    layer.w_up.matbatch_preq(&self.backend, xb_b, q8_b, b_len, hb2_b)?;
+                    for b in 0..b_len {
+                        let g_s = &mut hb_b[b * ffn_dim..(b + 1) * ffn_dim];
+                        let u_s = &hb2_b[b * ffn_dim..(b + 1) * ffn_dim];
+                        apply_activation(g_s, self.options.ffn_activation, &self.backend);
+                        for i in 0..ffn_dim {
+                            g_s[i] *= u_s[i];
+                        }
+                    }
+                    if ffn_dim % 32 == 0 && layer.w_down.is_quantized() {
+                        for b in 0..b_len {
+                            self.backend
+                                .quantize_q8(&hb_b[b * ffn_dim..(b + 1) * ffn_dim], &mut q8_b[b])?;
+                        }
+                    }
+                    layer.w_down.matbatch_preq(&self.backend, hb_b, q8_b, b_len, xb2_b)?;
+                }
+
+                for b in 0..b_len {
+                    let o_s = &mut xb2_b[b * dim..(b + 1) * dim];
+                    if let Some(pfn) = &ex.post_ffw_norm {
+                        let tmp = &mut norm_tmp[..dim];
+                        self.backend.rmsnorm(o_s, pfn, self.config.norm_eps, tmp)?;
+                        o_s.copy_from_slice(tmp);
+                    }
+                    let x_s = &mut x_b[b * dim..(b + 1) * dim];
+                    for i in 0..dim {
+                        x_s[i] += o_s[i];
+                    }
+                }
+            }
+
+            // Compute final logits only for the very last token of the entire prompt.
+            if base + b_len == n {
+                let last = &x_b[(b_len - 1) * dim..b_len * dim];
+                self.backend.rmsnorm(
+                    last,
+                    &self.weights.output_norm,
+                    self.config.norm_eps,
+                    &mut self.state.xb,
+                )?;
+                let out_weights = if self.config.tie_embeddings {
+                    &self.weights.token_emb
+                } else {
+                    self.weights.output.as_ref().unwrap_or(&self.weights.token_emb)
+                };
+                out_weights.matvec(&self.backend, &self.state.xb, out_logits)?;
+                if let Some(cap) = self.options.final_logit_softcap {
+                    softcap_in_place(out_logits, cap);
+                }
+            }
+            base += b_len;
+        }
         Ok(())
     }
 }

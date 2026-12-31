@@ -9,7 +9,9 @@ pub mod error;
 pub mod generate;
 pub mod gguf;
 pub mod gpt;
+pub mod kv_cache;
 pub mod llama;
+pub mod mmap;
 pub mod model;
 pub mod quant;
 pub mod registry;
@@ -32,10 +34,12 @@ pub use error::{NyrakError, Result};
 pub use generate::{generate_tokens, generate_tokens_with_control, GenerationStats};
 pub use gguf::{GgmlType, GgufFile, GgufTensorInfo, GgufValue};
 pub use gpt::{GptLayerWeights, GptModel, GptWeights};
+pub use kv_cache::{f16_to_f32, f32_to_f16, KvCacheType, LayerKvCache};
 pub use llama::{
     FfnActivation, LlamaLayerExtras, LlamaLayerWeights, LlamaModel, LlamaModelOptions,
     LlamaWeights, MoeFfnWeights, MoeScoring, RopeMode, SharedExpertWeights, WeightMatrix,
 };
+pub use mmap::MmapBytes;
 pub use model::{Architecture, Model, ModelConfig};
 pub use quant::{
     Q4KBlock, Q4KMatrix, Q4_0Block, Q4_0Matrix, Q6KBlock, Q6KMatrix, Q8_0Block, Q8_0Matrix,

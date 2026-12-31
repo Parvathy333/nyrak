@@ -3,6 +3,7 @@ use crate::deepseek::DeepSeek2Model;
 use crate::error::{NyrakError, Result};
 use crate::gguf::GgufFile;
 use crate::gpt::GptModel;
+use crate::kv_cache::KvCacheType;
 use crate::llama::{LlamaModel, RopeMode};
 use crate::model::{Model, ModelConfig};
 
@@ -75,6 +76,21 @@ impl<B: Backend> LoadedModel<B> {
             Self::Gpt(_) => {}
         }
     }
+
+    /// Configures KV cache precision (`F32`, `F16`, or `Q8_0`) for Llama-family models.
+    pub fn set_kv_type(&mut self, kv_type: KvCacheType) {
+        if let Self::Llama(m) = self {
+            m.set_kv_type(kv_type);
+        }
+    }
+
+    /// Exact allocated KV cache bytes (for Llama-family models; `None` otherwise).
+    pub fn kv_cache_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Llama(m) => Some(m.kv_cache_bytes()),
+            _ => None,
+        }
+    }
 }
 
 impl<B: Backend> Model for LoadedModel<B> {
@@ -115,6 +131,14 @@ impl<B: Backend> Model for LoadedModel<B> {
             Self::Llama(m) => m.reset(),
             Self::Gpt(m) => m.reset(),
             Self::DeepSeek2(m) => m.reset(),
+        }
+    }
+
+    fn forward_prefill(&mut self, tokens: &[usize], out_logits: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Llama(m) => m.forward_prefill(tokens, out_logits),
+            Self::Gpt(m) => m.forward_prefill(tokens, out_logits),
+            Self::DeepSeek2(m) => m.forward_prefill(tokens, out_logits),
         }
     }
 }

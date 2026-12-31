@@ -213,6 +213,13 @@ impl Q4_0Matrix {
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * (4 + Q4_0_BLOCK_SIZE / 2)
     }
+
+    #[inline]
+    pub fn dot_row_preq(&self, row: usize, x_q8: &[Q8_0Block], x_sums: &[i32]) -> f32 {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_row_q4_0_q8_0_unsigned(&self.blocks[s..s + bpr], x_q8, x_sums)
+    }
 }
 
 /// Computes `y = W * x` using unsigned `Q4_0 × Q8_0` 4-row tiled AVX2 integer dot products.
@@ -450,6 +457,13 @@ impl Q8_0Matrix {
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * (4 + Q8_0_BLOCK_SIZE)
     }
+
+    #[inline]
+    pub fn dot_row_preq(&self, row: usize, x_q8: &[Q8_0Block]) -> f32 {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_row_q8_0_q8_0(&self.blocks[s..s + bpr], x_q8)
+    }
 }
 
 /// Computes `y = W * x` using `Q8_0`-quantized activations + 4-row tiled AVX2 integer dot products.
@@ -624,6 +638,13 @@ impl Q4KMatrix {
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * std::mem::size_of::<Q4KBlock>()
     }
+
+    #[inline]
+    pub fn dot_row_preq(&self, row: usize, x_q8: &[Q8_0Block]) -> f32 {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_row_q4_k_q8_0(&self.blocks[s..s + bpr], x_q8)
+    }
 }
 
 /// Computes `y = W * x` using 2-row tiled `Q4_K × Q8_0` with precomputed `x_sums`.
@@ -781,6 +802,13 @@ impl Q6KMatrix {
 
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * std::mem::size_of::<Q6KBlock>()
+    }
+
+    #[inline]
+    pub fn dot_row_preq(&self, row: usize, x_q8: &[Q8_0Block]) -> f32 {
+        let bpr = self.blocks_per_row();
+        let s = row * bpr;
+        dot_row_q6_k_q8_0(&self.blocks[s..s + bpr], x_q8)
     }
 }
 

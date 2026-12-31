@@ -69,4 +69,17 @@ pub trait Model {
 
     /// Resets any internal KV cache / transient state for a fresh generation.
     fn reset(&mut self);
+
+    /// Runs chunked/batched prompt prefill over `tokens[0..n]` and writes logits for the final token.
+    ///
+    /// Default implementation calls `forward_token_with_logits` token-by-token so all architectures
+    /// remain compatible; `LlamaModel` overrides this with weight-reusing chunked prefill.
+    fn forward_prefill(&mut self, tokens: &[usize], out_logits: &mut [f32]) -> Result<()> {
+        let n = tokens.len();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let need_logits = pos + 1 == n;
+            self.forward_token_with_logits(tok, pos, need_logits, out_logits)?;
+        }
+        Ok(())
+    }
 }

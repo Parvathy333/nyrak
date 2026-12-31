@@ -1,4 +1,5 @@
 use crate::error::{NyrakError, Result};
+use crate::mmap::MmapBytes;
 use crate::quant::{
     Q4KBlock, Q4KMatrix, Q4_0Block, Q4_0Matrix, Q6KBlock, Q6KMatrix, Q8_0Block, Q8_0Matrix,
     Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE,
@@ -209,6 +210,35 @@ impl GgufTensorInfo {
     }
 }
 
+/// Backing store for parsed GGUF bytes (zero-copy `mmap`, owned `Vec<u8>`, or header-only).
+#[derive(Debug, Clone)]
+enum GgufBacking {
+    HeaderOnly,
+    Owned(Vec<u8>),
+    Mapped(MmapBytes),
+}
+
+impl GgufBacking {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::HeaderOnly => &[],
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped(m) => m.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn is_mapped(&self) -> bool {
+        matches!(self, Self::Mapped(_))
+    }
+}
+
 /// Parsed GGUF file header, metadata, and raw backing bytes.
 #[derive(Debug, Clone)]
 pub struct GgufFile {
@@ -219,16 +249,31 @@ pub struct GgufFile {
     pub data_offset: usize,
     /// Total file size in bytes (used for exact fallback tensor sizing on unknown quants).
     pub file_size: Option<u64>,
-    bytes: Vec<u8>,
+    backing: GgufBacking,
 }
 
 impl GgufFile {
-    /// Loads and parses a GGUF v2/v3 file from disk.
+    /// Loads and parses a GGUF v2/v3 file from disk using zero-copy memory mapping when available.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut file = File::open(path)?;
+        if let Ok(Some(mapped)) = MmapBytes::try_map(&file) {
+            return Self::from_backing(GgufBacking::Mapped(mapped));
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        Self::from_bytes(bytes)
+        Self::from_backing(GgufBacking::Owned(bytes))
+    }
+
+    /// Returns `true` when tensor payloads are backed by a zero-copy OS memory mapping.
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        self.backing.is_mapped()
+    }
+
+    /// Returns the total number of backing bytes accessible in memory (0 for header-only).
+    #[inline]
+    pub fn backing_len(&self) -> usize {
+        self.backing.as_slice().len()
     }
 
     /// Reads ONLY the GGUF header, metadata, and tensor table without loading tensor payloads.
@@ -325,13 +370,18 @@ impl GgufFile {
             tensors,
             data_offset,
             file_size,
-            bytes: Vec::new(),
+            backing: GgufBacking::HeaderOnly,
         })
     }
 
     /// Parses a GGUF v2/v3 payload from an in-memory byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let mut cur = Cursor::new(&bytes);
+        Self::from_backing(GgufBacking::Owned(bytes))
+    }
+
+    fn from_backing(backing: GgufBacking) -> Result<Self> {
+        let bytes = backing.as_slice();
+        let mut cur = Cursor::new(bytes);
 
         let magic = cur.read_bytes(4)?;
         if magic != GGUF_MAGIC {
@@ -431,7 +481,7 @@ impl GgufFile {
             tensors,
             data_offset,
             file_size,
-            bytes,
+            backing,
         })
     }
 
@@ -442,7 +492,8 @@ impl GgufFile {
 
     /// Returns the raw byte slice for a tensor (when its block layout is known).
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
-        if self.bytes.is_empty() {
+        let bytes = self.backing.as_slice();
+        if self.backing.is_empty() {
             return Err(NyrakError::InvalidData {
                 context: "GgufFile::tensor_bytes",
                 message: "GGUF was loaded with header-only mode (no tensor payload in memory)"
@@ -475,16 +526,16 @@ impl GgufFile {
                 context: "GgufFile::tensor_bytes",
                 message: format!("tensor '{name}' end offset overflow"),
             })?;
-        if end > self.bytes.len() {
+        if end > bytes.len() {
             return Err(NyrakError::InvalidData {
                 context: "GgufFile::tensor_bytes",
                 message: format!(
                     "tensor '{name}' range [{start}..{end}] exceeds loaded bytes ({})",
-                    self.bytes.len()
+                    bytes.len()
                 ),
             });
         }
-        Ok(&self.bytes[start..end])
+        Ok(&bytes[start..end])
     }
 
     /// Reads an `F32` tensor into an owned `Vec<f32>`.
