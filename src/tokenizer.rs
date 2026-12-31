@@ -386,6 +386,8 @@ impl Tokenizer {
         "<|system|>",
         "<|user|>",
         "<|end|>",
+        "<|eos|>",
+        "<|pad|>",
         "<start_of_turn>",
         "<end_of_turn>",
         "<s>",
@@ -399,6 +401,7 @@ impl Tokenizer {
         "<|eot_id|>",
         "<|end_of_text|>",
         "<|end|>",
+        "<|eos|>",
         "<end_of_turn>",
         "</s>",
     ];

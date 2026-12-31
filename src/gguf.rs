@@ -31,11 +31,20 @@ pub enum GgmlType {
     Q5K,
     Q6K,
     Q8K,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
+    Iq4Nl,
+    Iq3S,
+    Iq2S,
+    Iq4Xs,
     I8,
     I16,
     I32,
     I64,
     F64,
+    Bf16,
     Unknown(u32),
 }
 
@@ -56,11 +65,20 @@ impl GgmlType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             15 => Self::Q8K,
+            16 => Self::Iq2Xxs,
+            17 => Self::Iq2Xs,
+            18 => Self::Iq3Xxs,
+            19 => Self::Iq1S,
+            20 => Self::Iq4Nl,
+            21 => Self::Iq2S,
+            22 => Self::Iq3S,
+            23 => Self::Iq4Xs,
             24 => Self::I8,
             25 => Self::I16,
             26 => Self::I32,
             27 => Self::I64,
             28 => Self::F64,
+            30 => Self::Bf16,
             other => Self::Unknown(other),
         }
     }
@@ -69,17 +87,23 @@ impl GgmlType {
     pub fn block_layout(self) -> Option<(usize, usize)> {
         match self {
             Self::F32 | Self::I32 => Some((1, 4)),
-            Self::F16 | Self::I16 => Some((1, 2)),
+            Self::F16 | Self::I16 | Self::Bf16 => Some((1, 2)),
             Self::I8 => Some((1, 1)),
             Self::F64 | Self::I64 => Some((1, 8)),
-            Self::Q4_0 => Some((32, 18)),
+            Self::Q4_0 | Self::Iq4Nl => Some((32, 18)),
             Self::Q4_1 => Some((32, 20)),
             Self::Q5_0 => Some((32, 22)),
             Self::Q5_1 => Some((32, 24)),
             Self::Q8_0 => Some((32, 34)),
             Self::Q8_1 => Some((32, 36)),
+            Self::Iq1S => Some((256, 50)),
+            Self::Iq2Xxs => Some((256, 66)),
+            Self::Iq2Xs => Some((256, 74)),
+            Self::Iq2S => Some((256, 82)),
             Self::Q2K => Some((256, 84)),
-            Self::Q3K => Some((256, 110)),
+            Self::Iq3Xxs => Some((256, 98)),
+            Self::Q3K | Self::Iq3S => Some((256, 110)),
+            Self::Iq4Xs => Some((256, 136)),
             Self::Q4K => Some((256, 144)),
             Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
@@ -193,6 +217,8 @@ pub struct GgufFile {
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: Vec<GgufTensorInfo>,
     pub data_offset: usize,
+    /// Total file size in bytes (used for exact fallback tensor sizing on unknown quants).
+    pub file_size: Option<u64>,
     bytes: Vec<u8>,
 }
 
@@ -211,6 +237,7 @@ impl GgufFile {
     /// work cleanly without loading multi-GB tensor payloads into RAM.
     pub fn load_header<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = File::open(path)?;
+        let file_size = file.metadata().ok().map(|m| m.len());
         let mut reader = std::io::BufReader::new(file);
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic)?;
@@ -297,6 +324,7 @@ impl GgufFile {
             metadata,
             tensors,
             data_offset,
+            file_size,
             bytes: Vec::new(),
         })
     }
@@ -395,12 +423,14 @@ impl GgufFile {
             }
         }
 
+        let file_size = Some(bytes.len() as u64);
         Ok(Self {
             version,
             alignment,
             metadata,
             tensors,
             data_offset,
+            file_size,
             bytes,
         })
     }

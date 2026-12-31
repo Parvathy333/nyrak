@@ -61,16 +61,45 @@ fn run_info() {
 
 fn run_doctor(args: &[String]) {
     let Some(path) = args.first() else {
-        eprintln!("usage: nyrak doctor <model.gguf> [--json]");
+        eprintln!("usage: nyrak doctor <model.gguf> [-c <ctx>] [--json]");
         std::process::exit(1);
     };
-    let as_json = args.iter().any(|a| a == "--json");
+    let mut as_json = false;
+    let mut ctx_cap: Option<usize> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "-c" | "--ctx" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for {}", args[i]);
+                    std::process::exit(1);
+                });
+                ctx_cap = Some(
+                    v.parse::<usize>()
+                        .unwrap_or_else(|_| {
+                            eprintln!("invalid --ctx: {v}");
+                            std::process::exit(1);
+                        })
+                        .max(1),
+                );
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option: {other}");
+                std::process::exit(1);
+            }
+        }
+    }
     let gguf = GgufFile::load_header(path).unwrap_or_else(|err| {
         eprintln!("failed to load GGUF header '{path}': {err}");
         std::process::exit(1);
     });
     let host = HostInfo::detect();
-    let report = PreflightReport::analyze(&gguf, host);
+    let report = PreflightReport::analyze_with_ctx(&gguf, host, ctx_cap);
 
     if as_json {
         println!("{}", report.to_json());
@@ -85,10 +114,17 @@ fn run_doctor(args: &[String]) {
         if report.arch_supported { "supported" } else { "unsupported" }
     );
     println!("  Tensors:          {}", report.tensor_count);
-    println!("  Context length:   {}", report.context_len);
+    println!(
+        "  Context length:   {} eval_ctx (trained_ctx: {})",
+        report.eval_ctx, report.trained_ctx
+    );
     println!("  File weights:     {:.2} MiB", mib(report.file_weight_bytes));
     println!("  Loaded weights:   {:.2} MiB", mib(report.weight_bytes));
-    println!("  KV cache est.:    {:.2} MiB (FP32 full context)", mib(report.kv_cache_bytes));
+    println!(
+        "  KV cache est.:    {:.2} MiB (FP32 @ {} ctx)",
+        mib(report.kv_cache_bytes),
+        report.eval_ctx
+    );
     println!("  Runtime margin:   {:.2} MiB", mib(report.overhead_bytes));
     println!("  Total est. RAM:   {:.2} MiB", mib(report.total_estimated_bytes));
     if let (Some(total), Some(avail)) = (host.total_ram_bytes, host.avail_ram_bytes) {

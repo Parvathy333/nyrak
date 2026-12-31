@@ -43,10 +43,12 @@ pub enum ChatTemplate {
     Gemma,
     /// Phi-3 / Phi-4 instruct (`<|user|>\n...<|end|>\n<|assistant|>\n`).
     Phi3,
+    /// Grison SFT (`<|user|>question<|assistant|>answer<|eos|>`, no newlines, no `</s>`).
+    Grison,
 }
 
 impl ChatTemplate {
-    /// Parses a template name (`raw`, `chatml`, `llama3`, `zephyr`, `tinyllama`, `gemma`, `phi3`).
+    /// Parses a template name (`raw`, `chatml`, `llama3`, `zephyr`, `tinyllama`, `gemma`, `phi3`, `grison`).
     pub fn parse(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "raw" | "none" => Some(Self::Raw),
@@ -55,6 +57,7 @@ impl ChatTemplate {
             "zephyr" | "tinyllama" => Some(Self::Zephyr),
             "gemma" | "gemma2" | "gemma3" => Some(Self::Gemma),
             "phi3" | "phi4" | "phi" => Some(Self::Phi3),
+            "grison" => Some(Self::Grison),
             _ => None,
         }
     }
@@ -73,6 +76,9 @@ impl ChatTemplate {
             }
             if tpl.contains("<|end|>") && tpl.contains("<|user|>") {
                 return Self::Phi3;
+            }
+            if tpl.contains("<|user|>") && tpl.contains("<|assistant|>") && tpl.contains("<|eos|>") {
+                return Self::Grison;
             }
             if tpl.contains("<|user|>") && tpl.contains("<|assistant|>") {
                 return Self::Zephyr;
@@ -152,6 +158,19 @@ impl ChatTemplate {
                     out.push_str(&format!("{tag}\n{}<|end|>\n", m.content));
                 }
                 out.push_str("<|assistant|>\n");
+            }
+            Self::Grison => {
+                for m in messages {
+                    match m.role {
+                        ChatRole::System | ChatRole::User => {
+                            out.push_str(&format!("<|user|>{}", m.content));
+                        }
+                        ChatRole::Assistant => {
+                            out.push_str(&format!("<|assistant|>{}<|eos|>", m.content));
+                        }
+                    }
+                }
+                out.push_str("<|assistant|>");
             }
         }
         out

@@ -160,7 +160,9 @@ fn doctor_reports_unsupported_arch_and_reads_own_context() {
     let report = PreflightReport::analyze(&gguf, host);
     assert!(!report.arch_supported);
     assert_eq!(report.verdict, FitVerdict::UnsupportedArch);
-    assert_eq!(report.context_len, 262_144);
+    assert_eq!(report.trained_ctx, 262_144);
+    assert_eq!(report.eval_ctx, 4096);
+    assert_eq!(report.context_len, 4096);
     assert!(report.to_json().contains("\"verdict\":\"UNSUPPORTED_ARCH\""));
 }
 

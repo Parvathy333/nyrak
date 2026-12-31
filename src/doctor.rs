@@ -46,6 +46,9 @@ impl FitVerdict {
     }
 }
 
+/// Default runtime context cap used by `nyrak doctor` when a model's trained context exceeds 4096.
+pub const DEFAULT_EVAL_CTX: usize = 4096;
+
 /// Complete compatibility and memory-budget report for a GGUF model on the current host.
 #[derive(Debug, Clone)]
 pub struct PreflightReport {
@@ -57,20 +60,52 @@ pub struct PreflightReport {
     pub kv_cache_bytes: u64,
     pub overhead_bytes: u64,
     pub total_estimated_bytes: u64,
+    /// Active evaluation context used for KV-cache sizing (matches `eval_ctx`).
     pub context_len: usize,
+    /// Full trained context length reported in GGUF metadata (e.g. 262144 for LFM3/Dory2).
+    pub trained_ctx: usize,
+    /// Effective runtime evaluation context used for KV-cache estimation.
+    pub eval_ctx: usize,
     pub host: HostInfo,
     pub verdict: FitVerdict,
     pub recommendations: Vec<String>,
 }
 
 impl PreflightReport {
-    /// Analyzes a parsed GGUF header against host hardware without loading tensor payloads.
+    /// Analyzes a parsed GGUF header against host hardware using the default 4096 eval ctx cap.
     pub fn analyze(gguf: &GgufFile, host: HostInfo) -> Self {
+        Self::analyze_with_ctx(gguf, host, None)
+    }
+
+    /// Analyzes a parsed GGUF header with an optional explicit runtime `--ctx` cap.
+    pub fn analyze_with_ctx(gguf: &GgufFile, host: HostInfo, ctx_cap: Option<usize>) -> Self {
         let architecture = gguf
             .architecture()
             .unwrap_or("unknown")
             .to_ascii_lowercase();
         let arch_supported = crate::registry::is_supported_architecture(&architecture);
+
+        // Build offset-based fallback sizes so even unknown future quants never under-report disk size.
+        let mut sorted_offsets: Vec<(u64, usize)> = gguf
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.offset, idx))
+            .collect();
+        sorted_offsets.sort_unstable_by_key(|&(off, _)| off);
+        let payload_len = gguf
+            .file_size
+            .map(|fs| fs.saturating_sub(gguf.data_offset as u64));
+        let mut fallback_sizes = vec![0u64; gguf.tensors.len()];
+        for pos in 0..sorted_offsets.len() {
+            let (off, idx) = sorted_offsets[pos];
+            let span = if pos + 1 < sorted_offsets.len() {
+                sorted_offsets[pos + 1].0.saturating_sub(off)
+            } else {
+                payload_len.map(|p| p.saturating_sub(off)).unwrap_or(0)
+            };
+            fallback_sizes[idx] = span;
+        }
 
         // Track both on-disk tensor bytes and estimated in-RAM loaded bytes.
         let mut file_weight_bytes = 0u64;
@@ -78,10 +113,12 @@ impl PreflightReport {
         let mut unsupported_tensors = 0usize;
         let mut expanded_tensors = 0usize;
 
-        for t in &gguf.tensors {
-            if let Ok(Some(sz)) = t.byte_size() {
-                file_weight_bytes = file_weight_bytes.saturating_add(sz as u64);
-            }
+        for (idx, t) in gguf.tensors.iter().enumerate() {
+            let disk_sz = match t.byte_size() {
+                Ok(Some(sz)) => sz as u64,
+                _ => fallback_sizes[idx],
+            };
+            file_weight_bytes = file_weight_bytes.saturating_add(disk_sz);
             let numel = t.numel().unwrap_or(0) as u64;
             match t.dtype {
                 GgmlType::F32 => weight_bytes = weight_bytes.saturating_add(numel.saturating_mul(4)),
@@ -111,9 +148,7 @@ impl PreflightReport {
                 }
                 _ => {
                     unsupported_tensors += 1;
-                    if let Ok(Some(sz)) = t.byte_size() {
-                        weight_bytes = weight_bytes.saturating_add(sz as u64);
-                    }
+                    weight_bytes = weight_bytes.saturating_add(disk_sz);
                 }
             }
         }
@@ -137,7 +172,14 @@ impl PreflightReport {
         let hidden = get_u("embedding_length").unwrap_or(0);
         let heads = get_u("attention.head_count").unwrap_or(1).max(1);
         let kv_heads = get_u("attention.head_count_kv").unwrap_or(heads);
-        let context_len = get_u("context_length").unwrap_or(0);
+        let trained_ctx = get_u("context_length").unwrap_or(0);
+        let eval_ctx = match ctx_cap {
+            Some(cap) if cap > 0 => {
+                if trained_ctx > 0 { cap.min(trained_ctx) } else { cap }
+            }
+            _ => trained_ctx.min(DEFAULT_EVAL_CTX),
+        };
+        let context_len = eval_ctx;
         let head_dim = get_u("attention.key_length").unwrap_or(hidden / heads);
         let v_head_dim = get_u("attention.value_length").unwrap_or(head_dim);
 
@@ -146,14 +188,14 @@ impl PreflightReport {
             let kv_rank = get_u("attention.kv_lora_rank").unwrap_or(0);
             let rope_dim = get_u("rope.dimension_count").unwrap_or(0);
             (layers as u64)
-                .saturating_mul(context_len as u64)
+                .saturating_mul(eval_ctx as u64)
                 .saturating_mul((kv_rank + rope_dim) as u64)
                 .saturating_mul(4)
         } else {
             let k_dim = kv_heads.saturating_mul(head_dim);
             let v_dim = kv_heads.saturating_mul(v_head_dim);
             (layers as u64)
-                .saturating_mul(context_len as u64)
+                .saturating_mul(eval_ctx as u64)
                 .saturating_mul(k_dim.saturating_add(v_dim) as u64)
                 .saturating_mul(4)
         };
@@ -224,6 +266,8 @@ impl PreflightReport {
             overhead_bytes,
             total_estimated_bytes,
             context_len,
+            trained_ctx,
+            eval_ctx,
             host,
             verdict,
             recommendations,
@@ -248,7 +292,7 @@ impl PreflightReport {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "null".to_string());
         format!(
-            "{{\"architecture\":\"{}\",\"arch_supported\":{},\"tensor_count\":{},\"file_weight_bytes\":{},\"weight_bytes\":{},\"kv_cache_bytes\":{},\"overhead_bytes\":{},\"total_estimated_bytes\":{},\"context_len\":{},\"logical_threads\":{},\"total_ram_bytes\":{total_ram},\"avail_ram_bytes\":{avail_ram},\"verdict\":\"{}\",\"recommendations\":[{}]}}",
+            "{{\"architecture\":\"{}\",\"arch_supported\":{},\"tensor_count\":{},\"file_weight_bytes\":{},\"weight_bytes\":{},\"kv_cache_bytes\":{},\"overhead_bytes\":{},\"total_estimated_bytes\":{},\"context_len\":{},\"trained_ctx\":{},\"eval_ctx\":{},\"logical_threads\":{},\"total_ram_bytes\":{total_ram},\"avail_ram_bytes\":{avail_ram},\"verdict\":\"{}\",\"recommendations\":[{}]}}",
             escape_json(&self.architecture),
             self.arch_supported,
             self.tensor_count,
@@ -258,6 +302,8 @@ impl PreflightReport {
             self.overhead_bytes,
             self.total_estimated_bytes,
             self.context_len,
+            self.trained_ctx,
+            self.eval_ctx,
             self.host.logical_threads,
             self.verdict.as_str(),
             recs.join(",")
@@ -346,7 +392,38 @@ fn detect_os_memory() -> (Option<u64>, Option<u64>) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn detect_os_memory() -> (Option<u64>, Option<u64>) {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const i8,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut core::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let name = b"hw.memsize\0";
+    let mut total: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `name` is NUL-terminated and `total`/`len` match a `u64` output buffer.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr() as *const i8,
+            (&mut total as *mut u64).cast(),
+            &mut len,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && total > 0 {
+        (Some(total), None)
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn detect_os_memory() -> (Option<u64>, Option<u64>) {
     let Ok(content) = std::fs::read_to_string("/proc/meminfo") else {
         return (None, None);
