@@ -14,6 +14,8 @@ pub mod llama;
 pub mod mmap;
 pub mod model;
 pub mod quant;
+pub mod quantize;
+pub mod quants_ext;
 pub mod registry;
 pub mod sampler;
 pub mod server;
@@ -45,6 +47,8 @@ pub use quant::{
     Q4KBlock, Q4KMatrix, Q4_0Block, Q4_0Matrix, Q6KBlock, Q6KMatrix, Q8_0Block, Q8_0Matrix,
     Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE, QK_K,
 };
+pub use quantize::{quantize_gguf, QuantTarget, QuantizeReport};
+pub use quants_ext::ExtQuantMatrix;
 pub use registry::{
     is_supported_architecture, load_model_auto, load_model_auto_with_ctx, LoadedModel,
     SUPPORTED_ARCHITECTURES,

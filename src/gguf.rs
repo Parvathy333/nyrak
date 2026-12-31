@@ -705,10 +705,79 @@ impl GgufFile {
                 }
                 Ok(out)
             }
+            GgmlType::Bf16 => {
+                let mut out = Vec::with_capacity(raw.len() / 2);
+                for chunk in raw.chunks_exact(2) {
+                    let bits = (u16::from_le_bytes([chunk[0], chunk[1]]) as u32) << 16;
+                    out.push(f32::from_bits(bits));
+                }
+                Ok(out)
+            }
+            GgmlType::Q4_1 => {
+                let mut out = vec![0.0f32; info.numel()?];
+                for (b, chunk) in raw.chunks_exact(20).enumerate() {
+                    let dst = <&mut [f32; 32]>::try_from(&mut out[b * 32..(b + 1) * 32]).unwrap();
+                    crate::quants_ext::dequant_block_q4_1(chunk, dst);
+                }
+                Ok(out)
+            }
+            GgmlType::Q2K => {
+                let mut out = vec![0.0f32; info.numel()?];
+                for (b, chunk) in raw.chunks_exact(84).enumerate() {
+                    let dst = <&mut [f32; 256]>::try_from(&mut out[b * 256..(b + 1) * 256]).unwrap();
+                    crate::quants_ext::dequant_block_q2_k(chunk, dst);
+                }
+                Ok(out)
+            }
+            GgmlType::Q3K => {
+                let mut out = vec![0.0f32; info.numel()?];
+                for (b, chunk) in raw.chunks_exact(110).enumerate() {
+                    let dst = <&mut [f32; 256]>::try_from(&mut out[b * 256..(b + 1) * 256]).unwrap();
+                    crate::quants_ext::dequant_block_q3_k(chunk, dst);
+                }
+                Ok(out)
+            }
+            GgmlType::Q5K => {
+                let mut out = vec![0.0f32; info.numel()?];
+                for (b, chunk) in raw.chunks_exact(176).enumerate() {
+                    let dst = <&mut [f32; 256]>::try_from(&mut out[b * 256..(b + 1) * 256]).unwrap();
+                    crate::quants_ext::dequant_block_q5_k(chunk, dst);
+                }
+                Ok(out)
+            }
+            GgmlType::Iq4Xs => {
+                let mut out = vec![0.0f32; info.numel()?];
+                for (b, chunk) in raw.chunks_exact(136).enumerate() {
+                    let dst = <&mut [f32; 256]>::try_from(&mut out[b * 256..(b + 1) * 256]).unwrap();
+                    crate::quants_ext::dequant_block_iq4_xs(chunk, dst);
+                }
+                Ok(out)
+            }
             _ => Err(NyrakError::Unsupported(
-                "read_tensor_as_f32 supports F32, F16, Q8_0, Q4_0, Q5_0, Q5_1, Q4_K, and Q6_K",
+                "read_tensor_as_f32 supports F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, and IQ4_XS",
             )),
         }
+    }
+
+    /// Reads a 2D extended GGML tensor (`Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_XS`) directly packed in RAM.
+    pub fn read_tensor_ext_matrix(&self, name: &str) -> Result<crate::quants_ext::ExtQuantMatrix> {
+        let info = self
+            .tensor_info(name)
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_ext_matrix",
+                message: format!("tensor '{name}' not found"),
+            })?;
+        if info.dims.len() != 2 {
+            return Err(NyrakError::ShapeMismatch {
+                context: "GgufFile::read_tensor_ext_matrix",
+                expected: "2D tensor [cols, rows]".to_string(),
+                got: format!("dims {:?}", info.dims),
+            });
+        }
+        let cols = info.dims[0] as usize;
+        let rows = info.dims[1] as usize;
+        let raw = self.tensor_bytes(name)?;
+        crate::quants_ext::ExtQuantMatrix::from_raw_bytes(info.dtype, raw, rows, cols)
     }
 
     /// Reads a 2D GGML `Q8_0` tensor directly into a compact `Q8_0Matrix` without FP32 expansion.

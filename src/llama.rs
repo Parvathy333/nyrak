@@ -4,6 +4,7 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::kv_cache::{KvCacheType, LayerKvCache};
 use crate::model::{Architecture, Model, ModelConfig};
 use crate::quant::{Q4KMatrix, Q4_0Matrix, Q6KMatrix, Q8_0Matrix};
+use crate::quants_ext::ExtQuantMatrix;
 
 /// RoPE element pairing convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +48,8 @@ pub enum WeightMatrix {
     Q4_0(Q4_0Matrix),
     Q4K(Q4KMatrix),
     Q6K(Q6KMatrix),
+    /// Direct packed-bytes GGML matrix (`Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_XS`).
+    Ext(ExtQuantMatrix),
 }
 
 impl WeightMatrix {
@@ -61,6 +64,7 @@ impl WeightMatrix {
             Self::Q4_0(m) => m.rows(),
             Self::Q4K(m) => m.rows(),
             Self::Q6K(m) => m.rows(),
+            Self::Ext(m) => m.rows(),
         }
     }
 
@@ -71,6 +75,7 @@ impl WeightMatrix {
             Self::Q4_0(m) => m.cols(),
             Self::Q4K(m) => m.cols(),
             Self::Q6K(m) => m.cols(),
+            Self::Ext(m) => m.cols(),
         }
     }
 
@@ -82,6 +87,7 @@ impl WeightMatrix {
             Self::Q4_0(m) => m.byte_size(),
             Self::Q4K(m) => m.byte_size(),
             Self::Q6K(m) => m.byte_size(),
+            Self::Ext(m) => m.byte_size(),
         }
     }
 
@@ -93,6 +99,31 @@ impl WeightMatrix {
             Self::Q4_0(m) => backend.matvec_q4_0(m, x, y),
             Self::Q4K(m) => backend.matvec_q4_k(m, x, y),
             Self::Q6K(m) => backend.matvec_q6_k(m, x, y),
+            Self::Ext(m) => {
+                if x.len() != m.cols() || y.len() != m.rows() {
+                    return Err(NyrakError::ShapeMismatch {
+                        context: "WeightMatrix::matvec(Ext)",
+                        expected: format!("x {}, y {}", m.cols(), m.rows()),
+                        got: format!("x {}, y {}", x.len(), y.len()),
+                    });
+                }
+                let y_ptr = y.as_mut_ptr() as usize;
+                let rows = m.rows();
+                let r_chunk = 8usize;
+                let n_tasks = (rows + r_chunk - 1) / r_chunk;
+                backend.parallel_dispatch(n_tasks, &|task| {
+                    let r0 = task * r_chunk;
+                    let r1 = (r0 + r_chunk).min(rows);
+                    for r in r0..r1 {
+                        let v = m.dot_row_f32(r, x);
+                        // SAFETY: disjoint row slices owned by each task.
+                        unsafe {
+                            *(y_ptr as *mut f32).add(r) = v;
+                        }
+                    }
+                });
+                Ok(())
+            }
         }
     }
 
@@ -111,6 +142,7 @@ impl WeightMatrix {
             (Self::Q4_0(m), Some(q)) => backend.matvec_q4_0_preq(m, q, y),
             (Self::Q4K(m), Some(q)) => backend.matvec_q4_k_preq(m, q, y),
             (Self::Q6K(m), Some(q)) => backend.matvec_q6_k_preq(m, q, y),
+            (Self::Ext(_), _) => self.matvec(backend, x, y),
             _ => self.matvec(backend, x, y),
         }
     }
@@ -147,6 +179,12 @@ impl WeightMatrix {
                 crate::quant::matvec_q6_k_range(m, &q.blocks, 0, y);
                 Ok(())
             }
+            (Self::Ext(m), _) => {
+                for r in 0..m.rows() {
+                    y[r] = m.dot_row_f32(r, x);
+                }
+                Ok(())
+            }
             _ => Err(NyrakError::InvalidData {
                 context: "WeightMatrix::matvec_preq_single",
                 message: "missing pre-quantized activations for quantized matrix".to_string(),
@@ -156,7 +194,10 @@ impl WeightMatrix {
 
     #[inline]
     pub fn is_quantized(&self) -> bool {
-        !matches!(self, Self::F32 { .. })
+        matches!(
+            self,
+            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4K(_) | Self::Q6K(_)
+        )
     }
 
     /// Computes `y_batch[b, r] = dot(W[r], x_batch[b])` reusing each weight row across `b_len` tokens.
@@ -214,6 +255,7 @@ impl WeightMatrix {
                         Self::Q8_0(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
                         Self::Q4K(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
                         Self::Q6K(m) => m.dot_row_preq(r, &x_q8_batch[b].blocks),
+                        Self::Ext(m) => m.dot_row_f32(r, &x_batch[b * cols..(b + 1) * cols]),
                     };
                     // SAFETY: tasks own disjoint row ranges `r0..r1`, so index `b * rows + r` is unique.
                     unsafe {
@@ -241,6 +283,7 @@ impl WeightMatrix {
             Self::Q4_0(m) => m.dequantize_row(token_id, out),
             Self::Q4K(m) => m.dequantize_row(token_id, out),
             Self::Q6K(m) => m.dequantize_row(token_id, out),
+            Self::Ext(m) => m.dequantize_row(token_id, out),
         }
     }
 }
@@ -748,6 +791,13 @@ pub(crate) fn load_matrix_from_gguf(
     }
     if info.dtype == GgmlType::Q6K && cols % 256 == 0 {
         return Ok(WeightMatrix::Q6K(gguf.read_tensor_q6_k_matrix(name)?));
+    }
+    if ExtQuantMatrix::supports(info.dtype) {
+        if let Some((block_elems, _)) = info.dtype.block_layout() {
+            if cols % block_elems == 0 {
+                return Ok(WeightMatrix::Ext(gguf.read_tensor_ext_matrix(name)?));
+            }
+        }
     }
     let data = gguf.read_tensor_as_f32(name)?;
     Ok(WeightMatrix::from_f32(data, rows, cols))

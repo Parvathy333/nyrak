@@ -1,8 +1,9 @@
 use nyrak::doctor::escape_json;
 use nyrak::{
-    generate_speculative, generate_tokens_with_control, load_model_auto_with_ctx, Backend,
-    ChatMessage, ChatTemplate, CpuBackend, GgufFile, HostInfo, KvCacheType, LoadedModel, Model,
-    PreflightReport, Q4_0Matrix, Q8_0Matrix, RopeMode, Sampler, SamplerConfig, Tokenizer,
+    generate_speculative, generate_tokens_with_control, load_model_auto_with_ctx, quantize_gguf,
+    Backend, ChatMessage, ChatTemplate, CpuBackend, GgufFile, HostInfo, KvCacheType, LoadedModel,
+    Model, PreflightReport, Q4_0Matrix, Q8_0Matrix, QuantTarget, RopeMode, Sampler, SamplerConfig,
+    Tokenizer,
 };
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -20,6 +21,7 @@ fn print_usage() {
          \tnyrak speculate <draft> <target> -p \"prompt\"   Exact greedy speculative decoding\n\
          \tnyrak chat <model.gguf> [options]              Interactive prompt loop (loads once)\n\
          \tnyrak ui [--port 8787] [--host 127.0.0.1] [--api-key K] [-c N] [--models ./models] [--open]\n\
+         \tnyrak quantize <in.gguf> <out.gguf> [--type q8_0|q4_0]\n\
          \tnyrak autotune                                 Find optimal thread count for this CPU\n\
          \tnyrak bench                                    Run local CPU micro-benchmarks\n\
          \tnyrak help                                     Show this message\n\
@@ -976,6 +978,67 @@ fn run_ui(args: &[String]) {
     }
 }
 
+fn run_quantize(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!("usage: nyrak quantize <in.gguf> <out.gguf> [--type q8_0|q4_0]");
+        std::process::exit(1);
+    }
+    let input = &args[0];
+    let output = &args[1];
+    let mut target = QuantTarget::Q8_0;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" | "--type" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --type");
+                    std::process::exit(1);
+                });
+                target = QuantTarget::parse(v).unwrap_or_else(|| {
+                    eprintln!("invalid --type '{v}' (use q8_0 | q4_0)");
+                    std::process::exit(1);
+                });
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown option: {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    match quantize_gguf(input, output, target) {
+        Ok(rep) => {
+            let ratio = if rep.output_bytes > 0 {
+                rep.input_bytes as f64 / rep.output_bytes as f64
+            } else {
+                0.0
+            };
+            println!(
+                "Quantized '{}' -> '{}' ({})",
+                input,
+                output,
+                rep.target.as_str()
+            );
+            println!(
+                "  Input size:       {:.2} MiB",
+                rep.input_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "  Output size:      {:.2} MiB ({ratio:.2}x smaller)",
+                rep.output_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "  Tensors:          {} quantized, {} kept F32",
+                rep.quantized_tensors, rep.kept_f32_tensors
+            );
+        }
+        Err(err) => {
+            eprintln!("quantize failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -990,6 +1053,7 @@ fn main() {
             }
         },
         Some("doctor") => run_doctor(&args[2..]),
+        Some("quantize") => run_quantize(&args[2..]),
         Some("autotune") => run_autotune(),
         Some("ui") | Some("serve") => run_ui(&args[2..]),
         Some("run") => run_generate(&args[2..]),
