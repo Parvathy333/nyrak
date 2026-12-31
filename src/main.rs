@@ -926,7 +926,7 @@ fn bench_shape(rows: usize, cols: usize, iters: usize, threads: usize) {
 
 fn run_bench() {
     let host = HostInfo::detect();
-    let mt = host.logical_threads.min(4).max(1);
+    let mt = host.logical_threads.clamp(1, 4);
     println!("Nyrak CPU matvec benchmark — kernel: {}", CpuBackend::single_threaded().name());
     bench_shape(1024, 1024, 40, mt);
     bench_shape(4096, 4096, 10, mt);

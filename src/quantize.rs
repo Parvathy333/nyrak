@@ -127,7 +127,20 @@ pub fn quantize_gguf<P: AsRef<Path>, Q: AsRef<Path>>(
     output_path: Q,
     target: QuantTarget,
 ) -> Result<QuantizeReport> {
-    let gguf = GgufFile::load(&input_path)?;
+    let in_path = input_path.as_ref();
+    let out_path = output_path.as_ref();
+    if let Ok(in_canon) = std::fs::canonicalize(in_path) {
+        if let Ok(out_canon) = std::fs::canonicalize(out_path) {
+            if in_canon == out_canon {
+                return Err(NyrakError::InvalidData {
+                    context: "quantize_gguf",
+                    message: "output path must be different from input path (refusing to overwrite source in place)".to_string(),
+                });
+            }
+        }
+    }
+
+    let gguf = GgufFile::load(in_path)?;
     let input_bytes = gguf.file_size.unwrap_or(0);
 
     let mut quantized_tensors = 0usize;
@@ -154,7 +167,8 @@ pub fn quantize_gguf<P: AsRef<Path>, Q: AsRef<Path>>(
     }
 
     let alignment = GGUF_DEFAULT_ALIGNMENT;
-    let file = BufWriter::new(File::create(&output_path)?);
+    let tmp_path = out_path.with_extension(format!("nyrak-tmp-{}", std::process::id()));
+    let file = BufWriter::new(File::create(&tmp_path)?);
     let mut written = 0usize;
     let mut emit_to = |w: &mut BufWriter<File>, bytes: &[u8]| -> Result<()> {
         w.write_all(bytes)?;
@@ -203,18 +217,44 @@ pub fn quantize_gguf<P: AsRef<Path>, Q: AsRef<Path>>(
     // Pad header to 32-byte alignment.
     let pad = (alignment - (hdr.len() % alignment)) % alignment;
     hdr.resize(hdr.len() + pad, 0);
-    emit_to(&mut w, &hdr)?;
+    if let Err(err) = emit_to(&mut w, &hdr) {
+        drop(w);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
     // Emit aligned tensor payloads.
     let zeros = vec![0u8; alignment];
     for (_, _, _, bytes) in &payloads {
-        emit_to(&mut w, bytes)?;
+        if let Err(err) = emit_to(&mut w, bytes) {
+            drop(w);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         let tpad = (alignment - (bytes.len() % alignment)) % alignment;
         if tpad > 0 {
-            emit_to(&mut w, &zeros[..tpad])?;
+            if let Err(err) = emit_to(&mut w, &zeros[..tpad]) {
+                drop(w);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
         }
     }
-    w.flush()?;
+    if let Err(err) = w.flush() {
+        drop(w);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(NyrakError::Io(err));
+    }
+    drop(w);
+    drop(gguf);
+    #[cfg(target_os = "windows")]
+    if out_path.exists() {
+        let _ = std::fs::remove_file(out_path);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(NyrakError::Io(err));
+    }
 
     Ok(QuantizeReport {
         input_bytes,

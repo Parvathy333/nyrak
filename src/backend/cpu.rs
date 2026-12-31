@@ -278,7 +278,7 @@ impl Backend for CpuBackend {
             return;
         }
         if let Some(pool) = self.pool.as_ref() {
-            pool.parallel_for(count, |idx| f(idx));
+            pool.parallel_for(count, f);
         } else {
             for i in 0..count {
                 f(i);

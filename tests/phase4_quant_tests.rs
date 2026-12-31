@@ -130,3 +130,18 @@ fn quantize_gguf_roundtrip_on_real_stories15m() {
     drop(gguf);
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn quantize_refuses_in_place_overwrite_and_ext_rejects_overflow() {
+    let src = "models/stories15M-q8_0.gguf";
+    if std::path::Path::new(src).exists() {
+        assert!(
+            quantize_gguf(src, src, QuantTarget::Q4_0).is_err(),
+            "quantize_gguf must refuse overwriting input file in place"
+        );
+    }
+    assert!(
+        ExtQuantMatrix::from_raw_bytes(GgmlType::Q4_1, &[], usize::MAX, 32).is_err(),
+        "ExtQuantMatrix must reject overflowing dimensions"
+    );
+}

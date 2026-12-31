@@ -17,13 +17,16 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const STUDIO_HTML: &str = include_str!("ui.html");
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 128;
+const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_TOKENS_CAP: usize = 2048;
 
 /// Server startup configuration supporting loopback or LAN access, API key auth, and context cap.
@@ -210,13 +213,32 @@ pub fn serve_studio_configured(opts: ServerOptions) -> Result<()> {
         busy: Arc::new(AtomicBool::new(false)),
     });
     let state = Arc::new(Mutex::new(ServerState { cached: None }));
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     for stream in listener.incoming() {
         match stream {
-            Ok(conn) => {
+            Ok(mut conn) => {
+                if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+                    let _ = write_json(
+                        &mut conn,
+                        503,
+                        "Service Unavailable",
+                        r#"{"error":"too many concurrent connections"}"#,
+                    );
+                    continue;
+                }
+                active_conns.fetch_add(1, Ordering::AcqRel);
+                let active_c = Arc::clone(&active_conns);
                 let cfg_c = Arc::clone(&cfg);
                 let state_c = Arc::clone(&state);
                 thread::spawn(move || {
+                    struct ConnGuard(Arc<AtomicUsize>);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Release);
+                        }
+                    }
+                    let _guard = ConnGuard(active_c);
                     if let Err(err) = handle_connection(conn, &cfg_c, &state_c) {
                         eprintln!("[nyrak ui] connection error: {err}");
                     }
@@ -257,6 +279,36 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, max_bytes: usize) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader.by_ref().take((max_bytes + 1) as u64).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(NyrakError::InvalidData {
+            context: "http_header",
+            message: "header line exceeds safety limit".to_string(),
+        });
+    }
+    let s = String::from_utf8(buf).map_err(|_| NyrakError::InvalidData {
+        context: "http_header",
+        message: "invalid UTF-8 in HTTP header".to_string(),
+    })?;
+    Ok(Some(s))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn handle_connection(
     stream: TcpStream,
     cfg: &Arc<SharedConfig>,
@@ -267,10 +319,19 @@ fn handle_connection(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    let Some(request_line) = (match read_bounded_line(&mut reader, MAX_HEADER_BYTES) {
+        Ok(v) => v,
+        Err(_) => {
+            return write_json(
+                &mut writer,
+                431,
+                "Request Header Fields Too Large",
+                r#"{"error":"request line exceeds limit"}"#,
+            );
+        }
+    }) else {
         return Ok(());
-    }
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_json(&mut writer, 400, "Bad Request", r#"{"error":"bad request line"}"#);
@@ -280,18 +341,47 @@ fn handle_connection(
 
     let mut content_length = 0usize;
     let mut auth_header: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let Some(line) = (match read_bounded_line(&mut reader, MAX_HEADER_BYTES) {
+            Ok(v) => v,
+            Err(_) => {
+                return write_json(
+                    &mut writer,
+                    431,
+                    "Request Header Fields Too Large",
+                    r#"{"error":"header line exceeds limit"}"#,
+                );
+            }
+        }) else {
             break;
-        }
+        };
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return write_json(
+                &mut writer,
+                431,
+                "Request Header Fields Too Large",
+                r#"{"error":"too many HTTP headers"}"#,
+            );
+        }
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse().unwrap_or(0);
+                content_length = match val.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return write_json(
+                            &mut writer,
+                            400,
+                            "Bad Request",
+                            r#"{"error":"invalid Content-Length header"}"#,
+                        );
+                    }
+                };
             } else if name.trim().eq_ignore_ascii_case("authorization") {
                 auth_header = Some(val.trim().to_string());
             }
@@ -312,18 +402,26 @@ fn handle_connection(
         reader.read_exact(&mut body)?;
     }
 
-    let (path, query) = match target.split_once('?') {
+    let (raw_path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
         None => (target, ""),
     };
+    let mut path = raw_path;
+    while let Some(stripped) = path.strip_prefix("//") {
+        path = &raw_path[raw_path.len() - stripped.len() - 1..];
+    }
     let qparams = parse_query(query);
 
     if (path.starts_with("/api/") || path.starts_with("/v1/")) && path != "/api/health" {
         if let Some(expected_key) = &cfg.api_key {
             let ok = auth_header
                 .as_deref()
-                .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
-                .map(|tok| tok == expected_key)
+                .and_then(|h| {
+                    h.get(..7)
+                        .filter(|p| p.eq_ignore_ascii_case("bearer "))
+                        .map(|_| &h[7..])
+                })
+                .map(|tok| ct_eq(tok.as_bytes(), expected_key.as_bytes()))
                 .unwrap_or(false);
             if !ok {
                 return write_json(&mut writer, 401, "Unauthorized", r#"{"error":"invalid or missing Bearer API key"}"#);

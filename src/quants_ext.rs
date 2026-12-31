@@ -211,7 +211,13 @@ impl ExtQuantMatrix {
                 message: format!("cols ({cols}) must be a multiple of {block_elems} for {dtype:?}"),
             });
         }
-        let expected = rows * (cols / block_elems) * block_bytes;
+        let expected = rows
+            .checked_mul(cols / block_elems)
+            .and_then(|v| v.checked_mul(block_bytes))
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "ExtQuantMatrix::from_raw_bytes",
+                message: format!("byte size overflow for {dtype:?} [{rows}, {cols}]"),
+            })?;
         if raw.len() != expected {
             return Err(NyrakError::ShapeMismatch {
                 context: "ExtQuantMatrix::from_raw_bytes",
