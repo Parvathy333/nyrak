@@ -205,7 +205,9 @@ impl LayerKvCache {
         }
     }
 
-    /// Computes causal attention over this cache (supports `F32`, `F16`, and `Q8_0`).
+    /// Computes causal attention using **online-softmax (Flash-style)** single-pass tiling —
+    /// avoids full `scores[context_len]` RAM writes/reads on long contexts and uses runtime
+    /// `F16C` (`_mm256_cvtph_ps`) for `F16` KV and AVX2 integer SIMD for `Q8_0` KV when available.
     #[allow(clippy::too_many_arguments)]
     pub fn causal_attention(
         &self,
@@ -215,7 +217,7 @@ impl LayerKvCache {
         scale: f32,
         softcap: Option<f32>,
         sliding_window: Option<usize>,
-        scores: &mut [f32],
+        _scores: &mut [f32],
         out: &mut [f32],
     ) {
         let kv_group = num_heads / self.num_kv_heads;
@@ -228,32 +230,33 @@ impl LayerKvCache {
         for h in 0..num_heads {
             let q_head = &q[h * hd..(h + 1) * hd];
             let kv_h = h / kv_group;
-            let mut max_score = f32::NEG_INFINITY;
+            let out_head = &mut out[h * hd..(h + 1) * hd];
+            out_head.fill(0.0);
+
+            let mut m = f32::NEG_INFINITY;
+            let mut l = 0.0f32;
             for t in start_pos..seq_len {
                 let mut s = dot_cached(&self.k, t, kv_h, self.num_kv_heads, hd, q_head) * scale;
                 if let Some(cap) = softcap {
                     s = cap * (s / cap).tanh();
                 }
-                scores[t] = s;
-                if s > max_score {
-                    max_score = s;
+                let m_new = m.max(s);
+                let alpha = if l == 0.0 { 0.0 } else { (m - m_new).exp() };
+                let p = (s - m_new).exp();
+                if alpha != 1.0 {
+                    for o in out_head.iter_mut() {
+                        *o *= alpha;
+                    }
                 }
-            }
-            let mut sum = 0.0f32;
-            for s in &mut scores[start_pos..seq_len] {
-                let e = (*s - max_score).exp();
-                *s = e;
-                sum += e;
-            }
-            let inv_sum = 1.0 / sum;
-            for s in &mut scores[start_pos..seq_len] {
-                *s *= inv_sum;
-            }
-            let out_head = &mut out[h * hd..(h + 1) * hd];
-            out_head.fill(0.0);
-            for t in start_pos..seq_len {
-                let p = scores[t];
+                l = l * alpha + p;
+                m = m_new;
                 axpy_cached(&self.v, t, kv_h, self.num_kv_heads, hd, p, out_head);
+            }
+            if l > 0.0 {
+                let inv_l = 1.0 / l;
+                for o in out_head.iter_mut() {
+                    *o *= inv_l;
+                }
             }
         }
     }
@@ -330,27 +333,7 @@ fn dot_cached(
     let base = (t * num_kv_heads + kv_h) * head_dim;
     match storage {
         CacheStorage::F32(k) => crate::backend::simd::dot_f32_fast(q_head, &k[base..base + head_dim]),
-        CacheStorage::F16(k) => {
-            let ks = &k[base..base + head_dim];
-            let mut a0 = 0.0f32;
-            let mut a1 = 0.0f32;
-            let mut a2 = 0.0f32;
-            let mut a3 = 0.0f32;
-            let mut i = 0usize;
-            while i + 4 <= head_dim {
-                a0 += q_head[i] * f16_to_f32(ks[i]);
-                a1 += q_head[i + 1] * f16_to_f32(ks[i + 1]);
-                a2 += q_head[i + 2] * f16_to_f32(ks[i + 2]);
-                a3 += q_head[i + 3] * f16_to_f32(ks[i + 3]);
-                i += 4;
-            }
-            let mut acc = (a0 + a1) + (a2 + a3);
-            while i < head_dim {
-                acc += q_head[i] * f16_to_f32(ks[i]);
-                i += 1;
-            }
-            acc
-        }
+        CacheStorage::F16(k) => crate::backend::simd::dot_f32_f16_fast(q_head, &k[base..base + head_dim]),
         CacheStorage::Q8_0 {
             scales,
             quants,
@@ -366,11 +349,7 @@ fn dot_cached(
                 let start = b * bs;
                 let end = (start + bs).min(head_dim);
                 let d = f16_to_f32(scales[s_base + b]);
-                let mut acc = 0.0f32;
-                for i in start..end {
-                    acc += q_head[i] * (qs[i] as f32);
-                }
-                total += acc * d;
+                total += crate::backend::simd::dot_f32_i8_fast(&q_head[start..end], &qs[start..end]) * d;
             }
             total
         }
@@ -395,21 +374,7 @@ fn axpy_cached(
                 out_head[i] += weight * vs[i];
             }
         }
-        CacheStorage::F16(v) => {
-            let vs = &v[base..base + head_dim];
-            let mut i = 0usize;
-            while i + 4 <= head_dim {
-                out_head[i] += weight * f16_to_f32(vs[i]);
-                out_head[i + 1] += weight * f16_to_f32(vs[i + 1]);
-                out_head[i + 2] += weight * f16_to_f32(vs[i + 2]);
-                out_head[i + 3] += weight * f16_to_f32(vs[i + 3]);
-                i += 4;
-            }
-            while i < head_dim {
-                out_head[i] += weight * f16_to_f32(vs[i]);
-                i += 1;
-            }
-        }
+        CacheStorage::F16(v) => crate::backend::simd::axpy_f16_fast(weight, &v[base..base + head_dim], out_head),
         CacheStorage::Q8_0 {
             scales,
             quants,

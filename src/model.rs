@@ -82,4 +82,32 @@ pub trait Model {
         }
         Ok(())
     }
+
+    /// Runs chunked prompt prefill while checking `cancel` between chunks.
+    /// Returns `Ok(true)` if cancelled early, or `Ok(false)` when completed.
+    fn forward_prefill_with_cancel(
+        &mut self,
+        tokens: &[usize],
+        out_logits: &mut [f32],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
+        if is_cancelled() {
+            return Ok(true);
+        }
+        if cancel.is_none() || tokens.len() <= 16 {
+            self.forward_prefill(tokens, out_logits)?;
+            return Ok(false);
+        }
+        let n = tokens.len();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            if pos % 16 == 0 && is_cancelled() {
+                return Ok(true);
+            }
+            let need_logits = pos + 1 == n;
+            self.forward_token_with_logits(tok, pos, need_logits, out_logits)?;
+        }
+        Ok(false)
+    }
 }

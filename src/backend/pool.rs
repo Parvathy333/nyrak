@@ -173,6 +173,9 @@ struct SpinShared {
     busy: AtomicBool,
     panicked: AtomicBool,
     shutdown: AtomicBool,
+    park_lock: Mutex<()>,
+    park_cv: Condvar,
+    parked: AtomicUsize,
 }
 
 struct SpinOwner {
@@ -182,18 +185,22 @@ struct SpinOwner {
 
 impl Drop for SpinOwner {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.gen.fetch_add(1, Ordering::Release);
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        self.shared.gen.fetch_add(1, Ordering::SeqCst);
+        if self.shared.parked.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.park_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.shared.park_cv.notify_all();
+        }
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
     }
 }
 
-/// Lock-free persistent spin-wait barrier pool for ultra-low-latency CPU matvecs.
+/// Hybrid spin-then-park barrier pool for ultra-low-latency matvecs and ~0% idle CPU usage.
 ///
-/// Zero `Mutex`, zero `Condvar`, and zero heap allocations per layer dispatch.
-/// Safe against concurrent `Clone` callers (`busy` spin-lock) and worker/caller panics.
+/// Spins briefly between adjacent transformer layers, then parks idle workers on a `Condvar`
+/// between generation turns so laptops stay cool and quiet.
 #[derive(Clone)]
 pub struct SpinPool {
     owner: Arc<SpinOwner>,
@@ -212,6 +219,9 @@ impl SpinPool {
             busy: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            park_lock: Mutex::new(()),
+            park_cv: Condvar::new(),
+            parked: AtomicUsize::new(0),
         });
 
         let mut workers = Vec::with_capacity(worker_count);
@@ -278,7 +288,11 @@ impl SpinPool {
         shared.panicked.store(false, Ordering::Relaxed);
         shared.remaining.store(worker_count, Ordering::Relaxed);
         shared.job.store(&mut job, Ordering::Release);
-        shared.gen.fetch_add(1, Ordering::Release);
+        shared.gen.fetch_add(1, Ordering::SeqCst);
+        if shared.parked.load(Ordering::SeqCst) > 0 {
+            let _g = shared.park_lock.lock().unwrap_or_else(|p| p.into_inner());
+            shared.park_cv.notify_all();
+        }
 
         // Caller participates as worker 0, catching panics so we still wait for workers before unwinding.
         let caller_res = catch_unwind(AssertUnwindSafe(|| {
@@ -317,10 +331,21 @@ fn spin_worker_loop(shared: Arc<SpinShared>, worker_id: usize, num_threads: usiz
                 return;
             }
             spins = spins.wrapping_add(1);
-            if spins < 2048 {
+            if spins < 1024 {
                 std::hint::spin_loop();
-            } else {
+            } else if spins < 1152 {
                 thread::yield_now();
+            } else {
+                // Park cleanly on Condvar when idle between turns (~0% CPU usage).
+                let guard = shared.park_lock.lock().unwrap_or_else(|p| p.into_inner());
+                shared.parked.fetch_add(1, Ordering::SeqCst);
+                if shared.gen.load(Ordering::SeqCst) == last_gen
+                    && !shared.shutdown.load(Ordering::SeqCst)
+                {
+                    drop(shared.park_cv.wait(guard));
+                }
+                shared.parked.fetch_sub(1, Ordering::Release);
+                spins = 0;
             }
         }
         if shared.shutdown.load(Ordering::Acquire) {

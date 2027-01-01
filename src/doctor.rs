@@ -171,7 +171,6 @@ impl PreflightReport {
         let layers = get_u("block_count").unwrap_or(0);
         let hidden = get_u("embedding_length").unwrap_or(0);
         let heads = get_u("attention.head_count").unwrap_or(1).max(1);
-        let kv_heads = get_u("attention.head_count_kv").unwrap_or(heads);
         let trained_ctx = get_u("context_length").unwrap_or(0);
         let eval_ctx = match ctx_cap {
             Some(cap) if cap > 0 => {
@@ -183,7 +182,24 @@ impl PreflightReport {
         let head_dim = get_u("attention.key_length").unwrap_or(hidden / heads);
         let v_head_dim = get_u("attention.value_length").unwrap_or(head_dim);
 
-        // Accurate KV cache estimate: compact latent cache for DeepSeek2 MLA, else K+V FP32.
+        // Support per-layer `attention.head_count_kv` arrays (e.g. LFM2 / LFM2.5 where 0 = shortconv).
+        let kv_heads_per_layer: Option<Vec<usize>> = gguf
+            .metadata
+            .get(&format!("{architecture}.attention.head_count_kv"))
+            .and_then(|v| match v {
+                crate::gguf::GgufValue::Array(items) => Some(
+                    items
+                        .iter()
+                        .map(|x| x.as_u64().unwrap_or(0) as usize)
+                        .collect(),
+                ),
+                _ => None,
+            });
+        let kv_heads = get_u("attention.head_count_kv").unwrap_or(heads);
+        let l_cache = get_u("shortconv.l_cache").unwrap_or(3);
+
+        // Accurate KV cache estimate: compact latent cache for DeepSeek2 MLA, per-layer attention
+        // only + tiny shortconv rolling buffer for hybrid models (LFM2/LFM2.5), else K+V FP32.
         let kv_cache_bytes = if architecture == "deepseek2" {
             let kv_rank = get_u("attention.kv_lora_rank").unwrap_or(0);
             let rope_dim = get_u("rope.dimension_count").unwrap_or(0);
@@ -191,6 +207,26 @@ impl PreflightReport {
                 .saturating_mul(eval_ctx as u64)
                 .saturating_mul((kv_rank + rope_dim) as u64)
                 .saturating_mul(4)
+        } else if let Some(per_layer) = &kv_heads_per_layer {
+            let mut total = 0u64;
+            for &kh in per_layer.iter().take(layers.max(per_layer.len())) {
+                if kh == 0 {
+                    // Shortconv ring buffer: [l_cache - 1, hidden_dim] FP32.
+                    let conv_state = (l_cache.saturating_sub(1) as u64)
+                        .saturating_mul(hidden as u64)
+                        .saturating_mul(4);
+                    total = total.saturating_add(conv_state);
+                } else {
+                    let k_dim = kh.saturating_mul(head_dim);
+                    let v_dim = kh.saturating_mul(v_head_dim);
+                    total = total.saturating_add(
+                        (eval_ctx as u64)
+                            .saturating_mul(k_dim.saturating_add(v_dim) as u64)
+                            .saturating_mul(4),
+                    );
+                }
+            }
+            total
         } else {
             let k_dim = kv_heads.saturating_mul(head_dim);
             let v_dim = kv_heads.saturating_mul(v_head_dim);

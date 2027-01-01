@@ -4,14 +4,14 @@
 
 <p align="center">
   <strong>A tiny, zero-dependency, hardware-aware CPU inference framework for open LLMs and SLMs.</strong><br/>
-  Single ~1.15 MiB binary · Offline Web UI + OpenAI API + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA</code> SIMD.
+  Single ~1.59 MiB binary · Clickable TUI + OpenAI API + optional Web UI + CLI + Rust library · Pure Rust <code>std</code> · Runtime <code>AVX2+FMA+F16C</code> SIMD.
 </p>
 
 <p align="center">
   <a href="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Parvathy333/nyrak/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/Parvathy333/nyrak/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Parvathy333/nyrak?color=c9623b" /></a>
   <img alt="External Crates" src="https://img.shields.io/badge/external%20crates-0-22c55e" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-66%20passed-22c55e" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-70%20passed-22c55e" />
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-38bdf8" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-64748b" /></a>
 </p>
@@ -32,13 +32,14 @@ No Python, no PyTorch, no Rust toolchain, and no external API keys required.
 
 | Platform | Binary | Quick Start |
 | :--- | :--- | :--- |
-| **Windows (x86_64)** | [`nyrak-windows-x86_64.exe`](https://github.com/Parvathy333/nyrak/releases/latest) | **Double-click it** (auto-creates `models\` and opens your browser) |
+| **Windows (x86_64)** | [`nyrak-windows-x86_64.exe`](https://github.com/Parvathy333/nyrak/releases/latest) | **Double-click it** (opens clickable TUI; use `nyrak ui` for browser UI) |
 | **Linux (x86_64)** | [`nyrak-linux-x86_64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-linux-x86_64 && ./nyrak-linux-x86_64` |
 | **macOS (Apple Silicon)** | [`nyrak-macos-arm64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-macos-arm64 && ./nyrak-macos-arm64` |
 
 1. Download the binary for your OS from **[Releases](https://github.com/Parvathy333/nyrak/releases/latest)**.
-2. **Windows:** Double-click `nyrak-windows-x86_64.exe`. It automatically creates a `models` folder next to it, starts offline on an open `127.0.0.1` port (`8787`+), and **opens your browser** *(keep the small terminal window open while using Nyrak)*.
-3. Drop any compatible open-weight **`.gguf`** model into that `models` folder and click **Refresh** in the UI.
+2. **Default launch (`nyrak` / `nyrak tui`):** Opens the lightweight clickable pure-Rust terminal UI (mouse + keyboard, model sidebar, collapsible `<think>...</think>` toggle, live `tok/s` & `pp tok/s`, and clickable chips for `-c`, `kv_type`, `threads`, `temp`, `top_p`, `top_k`, `repeat_penalty`, and chat template).
+3. **Optional browser UI / API server:** Run `nyrak serve --port 8787 --models ./models --kv-type q8_0` (or `nyrak ui` to auto-open your browser on `127.0.0.1:8787`).
+4. Drop any compatible open-weight **`.gguf`** model into your `models` folder.
 
 > **First run on Windows:** Because open-source release builds are not code-signed yet, Windows SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can verify the binary's integrity against **`SHA256SUMS.txt`** below).
 
@@ -82,18 +83,19 @@ Nyrak reads `general.architecture` from GGUF metadata and dispatches automatical
 | **Google Gemma 1 / 2 / 3** | `gemma`, `gemma2`, `gemma3` *(text)* | `sqrt(dim)` emb scale, **GeGLU**, post-attn/post-FFN norms, **softcapping** (`Gemma2`), alternating **SWA**, Q/K norm & dual RoPE theta (`Gemma3`) |
 | **Microsoft Phi-3 / Phi-4** | `phi3`, `phi4` | Fused `attn_qkv` + fused `[gate, up]` `ffn_up` slicing, **partial RoPE** (`rope.dimension_count`) |
 | **Sparse MoE** | `mixtral`, `qwen2moe`, `qwen3moe` *(+ MoE layers in Llama-4/DeepSeek)* | Top-k softmax/sigmoid routing, 3D quantized `ffn_*_exps` slices, optional **shared experts** + `exp_probs_b` bias |
+| **Liquid AI LFM 2 / 2.5** | `lfm2`, `lfm2moe` | Hybrid per-layer `attention.head_count_kv` (`0` = `shortconv` ring buffer, `>0` = GQA attn), `token_embd_norm.weight` fallback, sigmoid MoE gating + `exp_probs_b` bias |
 | **DeepSeek-V2 / V3 / R1** | `deepseek2` | **Multi-head Latent Attention (MLA)** with compact latent KV cache, leading dense blocks, MoE + auxiliary-loss-free routing |
 | **GPT-family** | `gpt2`, `gpt` | LayerNorm (weight + bias), learned positional embeddings, combined QKV, exact `erf` GELU |
-| **Direct quantized RAM** | `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K` *(AVX2 int8)* · `Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_XS` *(packed bytes)* | Kept compressed in RAM with zero FP32 bloat |
+| **Direct quantized RAM** | `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K` *(AVX2 int8)* · `Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_XS` *(zero-copy `mmap` packed bytes)* | Kept compressed in RAM with zero FP32 bloat |
 | **Decoded on load** | `F32`, `F16`, `BF16`, `Q5_0`, `Q5_1` | Validated and expanded cleanly |
-| **Memory & KV cache** | Zero-copy `mmap` loader · `--kv-type f32 \| f16 \| q8_0` | `F16` = 2× less KV RAM, `Q8_0` = ~3.76× less KV RAM |
+| **Memory & KV cache** | Zero-copy `mmap` loader · `--kv-type f32 \| f16 \| q8_0` | Online-softmax (Flash-style) attention with runtime `F16C` (`_mm256_cvtph_ps`) & AVX2 `Q8_0` KV dots (`F16` = 2× less, `Q8_0` = ~3.76× less KV RAM) |
 | **Quantizer CLI** | `nyrak quantize <in.gguf> <out.gguf> --type q8_0\|q4_0` | Shrinks `F32`/`F16` models (e.g., `Grison-50M`) while keeping norms in `F32` |
-| **Tokenizers** | `SentencePiece`, `GPT-2 ByteLevel BPE` | Literal special tokens (`<\|im_end\|>`, `<\|eot_id\|>`, `<\|eos\|>`, `<\|pad\|>`, etc.) + multi-stop IDs |
+| **Tokenizers** | `SentencePiece`, `GPT-2 ByteLevel BPE` | Streaming `Utf8StreamDecoder`, literal special tokens (`<\|im_end\|>`, `<\|eot_id\|>`, `<\|eos\|>`, `<\|pad\|>`, etc.), `add_bos_token`, and `tokenizer.ggml.pre` (`lfm2`/`qwen2`/`llama3`/`gpt2`) |
 
 > **Honest verification matrix:**
-> - **Tested on real GGUF weights:** `stories15M-q4_0` / `q8_0` (CLI, `mmap`, `quantize`, `autotune --model`, Chat UI, OpenAI API, `F32`/`F16`/`Q8_0` KV), `tinyllama-1.1b-chat-v1.0.Q4_0` (`14.65 tok/s` on Ryzen 3 3250U), `qwen2.5-1.5b-instruct-q4_0` (`9.24 tok/s` on Ryzen 3 3250U), and `Grison-50M` (F32, 96–119 tok/s on Core 5 210H per user report).
-> - **Verified via synthetic unit & end-to-end tests (`66` total):** `Qwen3`, `Gemma 1/2/3`, `Phi-3/4`, `Mixtral`/`Qwen-MoE`, `DeepSeek2 MLA`, `Q4_K`/`Q6_K`/`Q4_1`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS` decoders, `Grison` chat template, `doctor` ctx capping & unknown-dtype byte sizing, and `--features vulkan` offload auto-fallback.
-> - **Not yet implemented (deferred honestly until sample GGUFs are available):** `qwen35moe`, `lfm3`, and `dory2` (non-standard delta-net / short-conv / Gated DeltaProduct + AdaLN mixers), vision/audio `mmproj` encoders, and compiled GPU compute shaders.
+> - **Tested on real GGUF weights:** `stories15M-q4_0` / `q8_0` (CLI, `mmap`, `quantize`, `autotune --model`, `serve`/OpenAI API, `F32`/`F16`/`Q8_0` KV), `tinyllama-1.1b-chat-v1.0.Q4_0` (`14.65 tok/s` on Ryzen 3 3250U), `qwen2.5-1.5b-instruct-q4_0` (`9.24 tok/s` on Ryzen 3 3250U), and `Grison-50M` (F32, 96–119 tok/s on Core 5 210H per user report).
+> - **Verified via synthetic unit & end-to-end tests (`70` total, plus `--features vulkan` check):** `lfm2moe` / `shortconv` + per-layer `head_count_kv` doctor/runtime sizing, `Utf8StreamDecoder` split multi-byte GPT-2 BPE reassembly, integer-pair `encode_gpt2` merges + `lfm2`/`llama3` digit pre-tokenization, `add_bos_token=false`, chunked prefill cancellation, TUI helpers (`parse_sgr_mouse`, `filter_think_blocks`), `Qwen3`, `Gemma 1/2/3`, `Phi-3/4`, `Mixtral`/`Qwen-MoE`, `DeepSeek2 MLA`, `Q4_K`/`Q6_K`/`Q4_1`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS` decoders, `Grison` chat template, `doctor` ctx capping & unknown-dtype byte sizing, and `--features vulkan` offload auto-fallback.
+> - **Not yet verified / deferred honestly:** real `LFM2.5-8B-A1B-Q4_K_M.gguf` parity testing vs `llama.cpp` (model file not present on this 8 GB dev laptop), `qwen35moe` / `lfm3` / `dory2`, raw on-disk 18B/34B/144B/210B zero-copy `Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` views (`ExtQuantMatrix` already uses zero-copy `mmap`), integer `maddubs` kernels inside `quants_ext.rs`, 4-row `Q4_K`/`Q6_K` tiling, `vpdpbusd` (`avxvnni`) inner loop (runtime feature-detected only), group-by-expert MoE prefill batching, `4xB` prefill register blocking, vision/audio `mmproj` encoders, and compiled GPU compute shaders.
 > - **Optional GPU feature flag (`--features vulkan`):** `Cargo.toml` defines an opt-in zero-dep `vulkan` feature with loader discovery and hybrid offload planning (`src/backend/gpu.rs`) that automatically falls back to `CpuBackend` when no compiled SPIR-V shaders are bundled. CUDA/Vulkan validation on NVIDIA GPUs can be automated via free Google Colab / Kaggle T4 notebooks.
 
 ---
@@ -117,13 +119,15 @@ Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-onl
 | **`4096 × 4096`** | `4.019 ms` (`8.35 GFLOP/s`) | `2.014 ms` (`16.66 GFLOP/s`) | `1.957 ms` (`17.14 GFLOP/s`) | **`1.050 ms` (`31.96 GFLOP/s`)** | **`0.568 ms` (`59.05 GFLOP/s`)** |
 | **`32000 × 2048`** *(LM head)* | `17.096 ms` (`7.67 GFLOP/s`) | `6.697 ms` (`19.57 GFLOP/s`) | `4.321 ms` (`30.34 GFLOP/s`) | **`3.999 ms` (`32.78 GFLOP/s`)** | **`2.780 ms` (`47.14 GFLOP/s`)** |
 
-### End-to-End Inference (`stories15M`, 60 tokens, greedy)
+### End-to-End Inference (`stories15M`, 4T, latest release build)
 
-| Model | Weights in RAM | FP32 SIMD Baseline | Current (`int8 AVX2 + SpinPool`) | Speedup |
+| Model | Workload | Weights in RAM | Prefill (`pp tok/s`) | Decode (`tg tok/s`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`stories15M-q8_0.gguf` (1T)** | `26.20 MiB` | `203.86 tok/s` (`0.29 s`) | **`408.22 tok/s` (`0.15 s`)** | **2.00× faster** |
-| **`stories15M-q4_0.gguf` (1T)** | `18.95 MiB` | `228.14 tok/s` (`0.26 s`) | **`381.64 tok/s` (`0.16 s`)** | **1.67× faster** |
-| **`stories15M-q4_0.gguf` (4T)** | `18.95 MiB` | `228.14 tok/s` (`0.26 s`) | **`649.50 tok/s` (`0.09 s`)** | **2.85× faster** |
+| **`stories15M-q4_0.gguf` (`kv=f32`)** | 71-tok prompt, 16 tok | `18.95 MiB` | **`4,447.8 tok/s`** | **`1,250.9 tok/s`** |
+| **`stories15M-q4_0.gguf` (`kv=f16`)** | 71-tok prompt, 16 tok | `18.95 MiB` | **`4,348.7 tok/s`** | **`1,374.4 tok/s`** *(F16C)* |
+| **`stories15M-q4_0.gguf` (`kv=q8_0`)** | 71-tok prompt, 16 tok | `18.95 MiB` | **`3,594.4 tok/s`** | **`1,355.2 tok/s`** |
+| **`stories15M-q4_0.gguf` (`kv=f32`)** | 5-tok prompt, 64 tok | `18.95 MiB` | **`2,593.4 tok/s`** | **`1,200.8 tok/s`** |
+| **`stories15M-q8_0.gguf` (`kv=f32`)** | 5-tok prompt, 64 tok | `26.20 MiB` | **`2,839.1 tok/s`** | **`985.2 tok/s`** |
 
 ### Speculative Decoding (`stories15M-q4_0` → `stories15M-q8_0`, `gamma = 4`)
 - **Accepted drafts:** `45 / 62` (**`72.6%`**)
@@ -161,11 +165,16 @@ cargo build --release --locked
 
 ### CLI Reference
 ```bash
-# Launch the offline Web UI (loopback-only at http://127.0.0.1:8787/)
-nyrak ui --port 8787 --models ./models -c 4096
+# Launch the default clickable pure-Rust TUI (mouse + keyboard)
+nyrak
+nyrak tui --models ./models
 
-# Enable phone-over-Wi-Fi + OpenAI-compatible API (/v1/chat/completions, /v1/models)
-nyrak ui --host 0.0.0.0 --port 8787 --models ./models --api-key mysecret -c 4096
+# Start the HTTP / OpenAI-compatible API server (loopback-only at http://127.0.0.1:8787/)
+nyrak serve --port 8787 --models ./models -c 4096 --kv-type q8_0
+
+# Optional browser Web UI (auto-opens browser) or phone-over-Wi-Fi LAN server
+nyrak ui --port 8787 --models ./models -c 4096 --kv-type q8_0
+nyrak serve --host 0.0.0.0 --port 8787 --models ./models --api-key mysecret -c 4096 --kv-type q8_0
 
 # Show host CPU, SIMD kernel, and memory capabilities
 nyrak info
@@ -259,10 +268,11 @@ src/
 ├── speculate.rs              # Exact greedy speculative decoding + KV resync
 ├── doctor.rs                 # Host RAM/CPU detection + preflight fit report + JSON
 ├── server.rs                 # Loopback-only HTTP/SSE server with model caching & path guards
-├── ui.html                   # Embedded offline web UI (warm-charcoal theme + intro screen)
+├── tui.rs                    # Clickable pure-Rust terminal UI (SGR mouse + <think> toggle)
+├── ui.html                   # Embedded offline web UI (optional via `nyrak ui`)
 ├── lib.rs                    # Public library API
 └── main.rs                   # CLI entry point
-tests/                        # 66 unit & integration tests across 15 test files
+tests/                        # 70 unit & integration tests across 16 test files
 CONTRIBUTING.md               # Contribution guidelines
 SECURITY.md                   # Local trust boundary & security reporting
 LICENSE                       # MIT License
@@ -286,5 +296,5 @@ LICENSE                       # MIT License
 - Released under the [MIT License](LICENSE).
 
 <p align="center">
-  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>52/52 tests passing</strong> · Windows · Linux · macOS
+  Built with pure Rust <code>std</code> · <strong>0 external crates</strong> · <strong>70/70 tests passing</strong> · Windows · Linux · macOS
 </p>

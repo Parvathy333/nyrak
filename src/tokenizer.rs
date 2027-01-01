@@ -17,12 +17,108 @@ pub struct Tokenizer {
     profile: TokenizerProfile,
     vocab: Vec<String>,
     scores: Vec<f32>,
-    merges: HashMap<(String, String), usize>,
+    /// Integer token-pair merge ranks (`(left_id, right_id) -> rank`) — zero String clones in hot loop.
+    merges: HashMap<(usize, usize), usize>,
     token_to_id: HashMap<String, usize>,
     byte_to_unicode: [char; 256],
     unicode_to_byte: HashMap<char, u8>,
+    /// Cached once in `Tokenizer::new()` to avoid scanning 128K vocab keys on every `encode()`.
+    use_sp_space: bool,
+    /// Optional `tokenizer.ggml.add_bos_token` GGUF metadata override.
+    pub add_bos_token: Option<bool>,
+    /// Optional `tokenizer.ggml.pre` pre-tokenizer identifier (`lfm2`, `qwen2`, `llama3`, `gpt2`, etc.).
+    pub pre_tokenizer: Option<String>,
     pub bos_id: Option<usize>,
     pub eos_id: Option<usize>,
+}
+
+/// Streaming UTF-8 decoder that buffers incomplete multi-byte sequences across BPE token boundaries.
+///
+/// Prevents emitting replacement characters (``) when emojis, CJK characters, or em-dashes span
+/// multiple GPT-2 Byte-Level tokens during live streaming output.
+#[derive(Debug, Default, Clone)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    /// Feeds one token ID into the stream and returns any complete UTF-8 text ready to display.
+    pub fn push_token(&mut self, tok: &Tokenizer, id: usize) -> String {
+        let Some(piece) = tok.vocab.get(id) else {
+            return String::new();
+        };
+        if tok.profile == TokenizerProfile::Gpt2ByteLevel {
+            let mut token_bytes = Vec::with_capacity(piece.len());
+            let mut all_mapped = true;
+            for ch in piece.chars() {
+                if let Some(&b) = tok.unicode_to_byte.get(&ch) {
+                    token_bytes.push(b);
+                } else {
+                    all_mapped = false;
+                    break;
+                }
+            }
+            if !all_mapped {
+                let mut out = self.flush();
+                out.push_str(piece);
+                return out;
+            }
+            self.pending.extend_from_slice(&token_bytes);
+            return self.drain_valid_utf8();
+        }
+        if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
+            if let Ok(byte) = u8::from_str_radix(&piece[3..5], 16) {
+                self.pending.push(byte);
+                return self.drain_valid_utf8();
+            }
+        }
+        let mut out = self.flush();
+        out.push_str(&piece.replace('\u{2581}', " "));
+        out
+    }
+
+    /// Flushes any remaining trailing bytes as lossy UTF-8 at end of generation.
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let out = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        out
+    }
+
+    fn drain_valid_utf8(&mut self) -> String {
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let up_to = err.valid_up_to();
+                    if up_to > 0 {
+                        let valid = std::str::from_utf8(&self.pending[..up_to]).unwrap();
+                        out.push_str(valid);
+                        self.pending.drain(..up_to);
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..bad_len);
+                    } else {
+                        // Incomplete trailing multi-byte sequence — wait for next token!
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Builds the exact GPT-2 / Hugging Face ByteLevel 256-byte ↔ Unicode bijection.
@@ -57,7 +153,18 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
 
 /// Minimal GPT-2-style pre-tokenizer splitting UTF-8 text into pieces matching whitespace,
 /// contractions, letter runs, digit runs, and punctuation — preserving leading spaces cleanly.
-fn gpt2_pretokenize(text: &str) -> Vec<&str> {
+/// Pre-tokenizes UTF-8 text respecting `tokenizer.ggml.pre` profiles (`lfm2`, `qwen2`, `llama3`, `gpt2`).
+fn gpt2_pretokenize_with_mode<'a>(text: &'a str, pre: Option<&str>) -> Vec<&'a str> {
+    let mode = pre.unwrap_or("gpt2").to_ascii_lowercase();
+    let max_digit_run = match mode.as_str() {
+        "qwen2" | "lfm2" | "lfm2moe" => 1usize,
+        "llama3" | "llama-bpe" => 3usize,
+        _ => usize::MAX,
+    };
+    gpt2_pretokenize_digits(text, max_digit_run)
+}
+
+fn gpt2_pretokenize_digits(text: &str, max_digit_run: usize) -> Vec<&str> {
     let mut pieces = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
@@ -152,11 +259,13 @@ fn gpt2_pretokenize(text: &str) -> Vec<&str> {
             continue;
         }
 
-        // Digits
+        // Digits (split individually for Qwen2/LFM2, groups of <=3 for Llama3, full run for GPT-2)
         if ch.is_numeric() {
             let mut j = i + 1;
-            while j < n && chars[j].1.is_numeric() {
+            let mut count = 1usize;
+            while j < n && chars[j].1.is_numeric() && count < max_digit_run {
                 j += 1;
+                count += 1;
             }
             let end = if j < n { chars[j].0 } else { text.len() };
             pieces.push(&text[start..end]);
@@ -215,6 +324,8 @@ impl Tokenizer {
         };
         let (byte_to_unicode, unicode_to_byte) = build_gpt2_byte_maps();
 
+        let use_sp_space = token_to_id.keys().any(|k| k.contains('\u{2581}'));
+
         Ok(Self {
             profile: TokenizerProfile::SentencePiece,
             vocab,
@@ -223,6 +334,9 @@ impl Tokenizer {
             token_to_id,
             byte_to_unicode,
             unicode_to_byte,
+            use_sp_space,
+            add_bos_token: None,
+            pre_tokenizer: None,
             bos_id,
             eos_id,
         })
@@ -248,9 +362,9 @@ impl Tokenizer {
         let mut merges = HashMap::with_capacity(merges_list.len());
         for (rank, line) in merges_list.iter().enumerate() {
             if let Some((a, b)) = line.split_once(' ') {
-                merges
-                    .entry((a.to_owned(), b.to_owned()))
-                    .or_insert(rank);
+                if let (Some(&ia), Some(&ib)) = (token_to_id.get(a), token_to_id.get(b)) {
+                    merges.entry((ia, ib)).or_insert(rank);
+                }
             }
         }
         let (byte_to_unicode, unicode_to_byte) = build_gpt2_byte_maps();
@@ -264,6 +378,9 @@ impl Tokenizer {
             token_to_id,
             byte_to_unicode,
             unicode_to_byte,
+            use_sp_space: false,
+            add_bos_token: None,
+            pre_tokenizer: None,
             bos_id,
             eos_id,
         })
@@ -310,6 +427,16 @@ impl Tokenizer {
             .and_then(|v| v.as_u64())
             .map(|v| v as usize);
 
+        let add_bos_token = gguf.metadata.get("tokenizer.ggml.add_bos_token").and_then(|v| match v {
+            GgufValue::Bool(b) => Some(*b),
+            _ => None,
+        });
+        let pre_tokenizer = gguf
+            .metadata
+            .get("tokenizer.ggml.pre")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_owned());
+
         let model_type = gguf
             .metadata
             .get("tokenizer.ggml.model")
@@ -323,7 +450,7 @@ impl Tokenizer {
             _ => !has_scores && has_merges,
         };
 
-        if use_gpt2 {
+        let mut tok = if use_gpt2 {
             let merges_list = match gguf.metadata.get("tokenizer.ggml.merges") {
                 Some(GgufValue::Array(items)) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -336,25 +463,37 @@ impl Tokenizer {
                 }
                 _ => Vec::new(),
             };
-            return Self::new_gpt2(vocab, merges_list, bos_id, eos_id);
-        }
-
-        let scores = match gguf.metadata.get("tokenizer.ggml.scores") {
-            Some(GgufValue::Array(items)) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let v = item.as_f32().ok_or_else(|| NyrakError::InvalidData {
-                        context: "Tokenizer::from_gguf",
-                        message: "score entry is not numeric".to_string(),
-                    })?;
-                    out.push(v);
+            Self::new_gpt2(vocab, merges_list, bos_id, eos_id)?
+        } else {
+            let scores = match gguf.metadata.get("tokenizer.ggml.scores") {
+                Some(GgufValue::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let v = item.as_f32().ok_or_else(|| NyrakError::InvalidData {
+                            context: "Tokenizer::from_gguf",
+                            message: "score entry is not numeric".to_string(),
+                        })?;
+                        out.push(v);
+                    }
+                    out
                 }
-                out
-            }
-            _ => Vec::new(),
+                _ => Vec::new(),
+            };
+            Self::new(vocab, scores, bos_id, eos_id)?
         };
+        tok.add_bos_token = add_bos_token;
+        tok.pre_tokenizer = pre_tokenizer;
+        Ok(tok)
+    }
 
-        Self::new(vocab, scores, bos_id, eos_id)
+    /// Returns whether a BOS token should be prepended based on `tokenizer.ggml.add_bos_token`
+    /// metadata (defaults to `bos_id.is_some()` when metadata is absent).
+    #[inline]
+    pub fn should_add_bos(&self) -> bool {
+        match self.add_bos_token {
+            Some(flag) => flag && self.bos_id.is_some(),
+            None => self.bos_id.is_some(),
+        }
     }
 
     #[inline]
@@ -485,8 +624,7 @@ impl Tokenizer {
             return tokens;
         }
 
-        let use_sp_space = self.token_to_id.keys().any(|k| k.contains('\u{2581}'));
-        let normalized = if use_sp_space {
+        let normalized = if self.use_sp_space {
             text.replace(' ', "\u{2581}")
         } else {
             text.to_owned()
@@ -554,18 +692,23 @@ impl Tokenizer {
             return out;
         }
 
-        for piece in gpt2_pretokenize(text) {
-            let mut syms: Vec<String> = piece
-                .bytes()
-                .map(|b| self.byte_to_unicode[b as usize].to_string())
-                .collect();
+        let mut merged = String::new();
+        for piece in gpt2_pretokenize_with_mode(text, self.pre_tokenizer.as_deref()) {
+            let mut ids: Vec<usize> = Vec::with_capacity(piece.len());
+            let mut buf = [0u8; 4];
+            for b in piece.bytes() {
+                let s = self.byte_to_unicode[b as usize].encode_utf8(&mut buf);
+                if let Some(&id) = self.token_to_id.get(s) {
+                    ids.push(id);
+                }
+            }
 
-            // Iteratively merge the lowest-rank pair present in `self.merges`.
-            while syms.len() > 1 {
+            // Iteratively merge the lowest-rank integer token pair — ZERO String clones!
+            while ids.len() > 1 {
                 let mut best_rank = usize::MAX;
                 let mut best_pos = None;
-                for i in 0..syms.len() - 1 {
-                    if let Some(&rank) = self.merges.get(&(syms[i].clone(), syms[i + 1].clone())) {
+                for i in 0..ids.len() - 1 {
+                    if let Some(&rank) = self.merges.get(&(ids[i], ids[i + 1])) {
                         if rank < best_rank {
                             best_rank = rank;
                             best_pos = Some(i);
@@ -575,15 +718,18 @@ impl Tokenizer {
                 let Some(pos) = best_pos else {
                     break;
                 };
-                let next = syms.remove(pos + 1);
-                syms[pos].push_str(&next);
-            }
-
-            for sym in syms {
-                if let Some(&id) = self.token_to_id.get(&sym) {
-                    out.push(id);
+                merged.clear();
+                merged.push_str(&self.vocab[ids[pos]]);
+                merged.push_str(&self.vocab[ids[pos + 1]]);
+                if let Some(&new_id) = self.token_to_id.get(&merged) {
+                    ids[pos] = new_id;
+                    ids.remove(pos + 1);
+                } else {
+                    break;
                 }
             }
+
+            out.extend(ids);
         }
 
         out

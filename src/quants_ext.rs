@@ -8,6 +8,7 @@ use crate::backend::simd::dot_f32_fast;
 use crate::error::{NyrakError, Result};
 use crate::gguf::GgmlType;
 use crate::kv_cache::f16_to_f32;
+use crate::mmap::MmapBytes;
 
 /// Non-linear 4-bit codebook from GGML `ggml-quants.c` (`kvalues_iq4nl`).
 pub const KVALUES_IQ4NL: [i8; 16] = [
@@ -181,7 +182,38 @@ pub fn dequant_block_iq4_xs(block: &[u8], out: &mut [f32; 256]) {
     }
 }
 
+/// Backing bytes for zero-copy packed GGML tensors (OS `mmap` slice or owned `Vec<u8>`).
+#[derive(Debug, Clone)]
+enum ExtStorage {
+    Owned(Vec<u8>),
+    Mapped {
+        mmap: MmapBytes,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl ExtStorage {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped { mmap, start, len } => &mmap.as_slice()[*start..*start + *len],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+}
+
 /// Direct packed-bytes quantized weight matrix for `Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, and `IQ4_XS`.
+///
+/// Backed directly by OS `mmap` pages when loaded from disk (zero heap copy, zero FP32 bloat).
 #[derive(Debug, Clone)]
 pub struct ExtQuantMatrix {
     dtype: GgmlType,
@@ -189,7 +221,7 @@ pub struct ExtQuantMatrix {
     cols: usize,
     block_elems: usize,
     block_bytes: usize,
-    data: Vec<u8>,
+    data: ExtStorage,
 }
 
 impl ExtQuantMatrix {
@@ -199,30 +231,36 @@ impl ExtQuantMatrix {
         rows: usize,
         cols: usize,
     ) -> Result<Self> {
-        if !Self::supports(dtype) {
-            return Err(NyrakError::Unsupported("unsupported extended quant type"));
-        }
-        let (block_elems, block_bytes) = dtype.block_layout().ok_or(NyrakError::Unsupported(
-            "unknown block layout for extended quant type",
-        ))?;
-        if cols == 0 || cols % block_elems != 0 {
-            return Err(NyrakError::InvalidData {
-                context: "ExtQuantMatrix::from_raw_bytes",
-                message: format!("cols ({cols}) must be a multiple of {block_elems} for {dtype:?}"),
-            });
-        }
-        let expected = rows
-            .checked_mul(cols / block_elems)
-            .and_then(|v| v.checked_mul(block_bytes))
-            .ok_or_else(|| NyrakError::InvalidData {
-                context: "ExtQuantMatrix::from_raw_bytes",
-                message: format!("byte size overflow for {dtype:?} [{rows}, {cols}]"),
-            })?;
-        if raw.len() != expected {
-            return Err(NyrakError::ShapeMismatch {
-                context: "ExtQuantMatrix::from_raw_bytes",
-                expected: format!("{expected} bytes for {dtype:?} [{rows}, {cols}]"),
-                got: format!("{} bytes", raw.len()),
+        let (block_elems, block_bytes) = Self::validate(dtype, raw.len(), rows, cols)?;
+        Ok(Self {
+            dtype,
+            rows,
+            cols,
+            block_elems,
+            block_bytes,
+            data: ExtStorage::Owned(raw.to_vec()),
+        })
+    }
+
+    /// Zero-copy view directly over an OS memory-mapped GGUF tensor slice.
+    pub fn from_mmap_slice(
+        dtype: GgmlType,
+        mmap: MmapBytes,
+        start: usize,
+        len: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self> {
+        let (block_elems, block_bytes) = Self::validate(dtype, len, rows, cols)?;
+        let end = start.checked_add(len).ok_or_else(|| NyrakError::InvalidData {
+            context: "ExtQuantMatrix::from_mmap_slice",
+            message: "mmap slice range overflow".to_string(),
+        })?;
+        if end > mmap.len() {
+            return Err(NyrakError::OutOfBounds {
+                context: "ExtQuantMatrix::from_mmap_slice",
+                index: end,
+                len: mmap.len(),
             });
         }
         Ok(Self {
@@ -231,8 +269,43 @@ impl ExtQuantMatrix {
             cols,
             block_elems,
             block_bytes,
-            data: raw.to_vec(),
+            data: ExtStorage::Mapped { mmap, start, len },
         })
+    }
+
+    fn validate(dtype: GgmlType, byte_len: usize, rows: usize, cols: usize) -> Result<(usize, usize)> {
+        if !Self::supports(dtype) {
+            return Err(NyrakError::Unsupported("unsupported extended quant type"));
+        }
+        let (block_elems, block_bytes) = dtype.block_layout().ok_or(NyrakError::Unsupported(
+            "unknown block layout for extended quant type",
+        ))?;
+        if cols == 0 || cols % block_elems != 0 {
+            return Err(NyrakError::InvalidData {
+                context: "ExtQuantMatrix::validate",
+                message: format!("cols ({cols}) must be a multiple of {block_elems} for {dtype:?}"),
+            });
+        }
+        let expected = rows
+            .checked_mul(cols / block_elems)
+            .and_then(|v| v.checked_mul(block_bytes))
+            .ok_or_else(|| NyrakError::InvalidData {
+                context: "ExtQuantMatrix::validate",
+                message: format!("byte size overflow for {dtype:?} [{rows}, {cols}]"),
+            })?;
+        if byte_len != expected {
+            return Err(NyrakError::ShapeMismatch {
+                context: "ExtQuantMatrix::validate",
+                expected: format!("{expected} bytes for {dtype:?} [{rows}, {cols}]"),
+                got: format!("{byte_len} bytes"),
+            });
+        }
+        Ok((block_elems, block_bytes))
+    }
+
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.data, ExtStorage::Mapped { .. })
     }
 
     #[inline]
@@ -278,7 +351,7 @@ impl ExtQuantMatrix {
             });
         }
         let rb = self.row_bytes();
-        let src = &self.data[row * rb..(row + 1) * rb];
+        let src = &self.data.as_slice()[row * rb..(row + 1) * rb];
         match self.dtype {
             GgmlType::Q4_1 => {
                 for (b, chunk) in src.chunks_exact(20).enumerate() {
@@ -323,7 +396,7 @@ impl ExtQuantMatrix {
     #[inline]
     pub fn dot_row_f32(&self, row: usize, x: &[f32]) -> f32 {
         let rb = self.row_bytes();
-        let src = &self.data[row * rb..(row + 1) * rb];
+        let src = &self.data.as_slice()[row * rb..(row + 1) * rb];
         let mut acc = 0.0f32;
         match self.dtype {
             GgmlType::Q4_1 => {

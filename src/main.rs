@@ -1,9 +1,9 @@
 use nyrak::doctor::escape_json;
 use nyrak::{
     generate_speculative, generate_tokens_with_control, load_model_auto_with_ctx, quantize_gguf,
-    Backend, ChatMessage, ChatTemplate, CpuBackend, GgufFile, HostInfo, KvCacheType, LoadedModel,
-    Model, PreflightReport, Q4_0Matrix, Q8_0Matrix, QuantTarget, RopeMode, Sampler, SamplerConfig,
-    Tokenizer,
+    run_tui, Backend, ChatMessage, ChatTemplate, CpuBackend, GgufFile, HostInfo, KvCacheType,
+    LoadedModel, Model, PreflightReport, Q4_0Matrix, Q8_0Matrix, QuantTarget, RopeMode, Sampler,
+    SamplerConfig, Tokenizer, Utf8StreamDecoder,
 };
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -20,7 +20,9 @@ fn print_usage() {
          \tnyrak run <model.gguf> -p \"prompt\" [options]   Run streaming CPU inference\n\
          \tnyrak speculate <draft> <target> -p \"prompt\"   Exact greedy speculative decoding\n\
          \tnyrak chat <model.gguf> [options]              Interactive prompt loop (loads once)\n\
-         \tnyrak ui [--port 8787] [--host 127.0.0.1] [--api-key K] [-c N] [--models ./models] [--open]\n\
+         \tnyrak [tui] [--models ./models]               Launch clickable terminal UI (default)\n\
+         \tnyrak serve [--port 8787] [--host 127.0.0.1] [--api-key K] [-c N] [--kv-type T] [--models ./models]\n\
+         \tnyrak ui [--port 8787] [--models ./models] [--open]  Launch optional browser Web UI\n\
          \tnyrak quantize <in.gguf> <out.gguf> [--type q8_0|q4_0]\n\
          \tnyrak autotune [--model <model.gguf>]          Find optimal thread count for this CPU\n\
          \tnyrak bench                                    Run local CPU micro-benchmarks\n\
@@ -187,7 +189,7 @@ fn run_autotune(args: &[String]) {
             eprintln!("failed to load tokenizer: {err}");
             std::process::exit(1);
         });
-        let prompt_ids = tok.encode("Once upon a time", tok.bos_id.is_some());
+        let prompt_ids = tok.encode("Once upon a time", tok.should_add_bos());
         println!("Nyrak Autotune (model-aware) — '{path}'");
         let mut best_t = 1usize;
         let mut best_tg = 0.0f64;
@@ -628,8 +630,9 @@ fn run_speculate(args: &[String]) {
             std::process::exit(1);
         });
 
-    let prompt_tokens = tokenizer.encode(&prompt, tokenizer.bos_id.is_some());
+    let prompt_tokens = tokenizer.encode(&prompt, tokenizer.should_add_bos());
     let mut collected = String::new();
+    let mut utf8 = Utf8StreamDecoder::new();
     if !as_json {
         print!("{prompt}");
         let _ = io::stdout().flush();
@@ -643,7 +646,10 @@ fn run_speculate(args: &[String]) {
         gamma,
         tokenizer.eos_id,
         |tok| {
-            let piece = tokenizer.decode_token(tok);
+            let piece = utf8.push_token(&tokenizer, tok);
+            if piece.is_empty() {
+                return;
+            }
             if as_json {
                 collected.push_str(&piece);
             } else {
@@ -653,6 +659,15 @@ fn run_speculate(args: &[String]) {
         },
     ) {
         Ok((_, stats)) => {
+            let tail = utf8.flush();
+            if !tail.is_empty() {
+                if as_json {
+                    collected.push_str(&tail);
+                } else {
+                    print!("{tail}");
+                    let _ = io::stdout().flush();
+                }
+            }
             if as_json {
                 println!(
                     "{{\"mode\":\"speculative\",\"prompt\":\"{}\",\"output\":\"{}\",\"generated_tokens\":{},\"draft_proposals\":{},\"draft_accepted\":{},\"acceptance_rate\":{:.4},\"target_forward_calls\":{},\"elapsed_secs\":{:.6},\"tokens_per_sec\":{:.4}}}",
@@ -694,12 +709,13 @@ fn run_generate(args: &[String]) {
     } else {
         opts.prompt.clone()
     };
-    let prompt_tokens = tokenizer.encode(&effective_prompt, tokenizer.bos_id.is_some());
+    let prompt_tokens = tokenizer.encode(&effective_prompt, tokenizer.should_add_bos());
     let mut sampler = Sampler::new(opts.sampler_cfg);
 
     let weights_bytes = model.weights_byte_size();
     let weights_mb = weights_bytes as f64 / (1024.0 * 1024.0);
     let mut collected = String::new();
+    let mut utf8 = Utf8StreamDecoder::new();
     if !opts.as_json && !opts.chat_mode {
         print!("{}", opts.prompt);
         let _ = io::stdout().flush();
@@ -713,7 +729,10 @@ fn run_generate(args: &[String]) {
         &stop_ids,
         None,
         |tok| {
-            let piece = tokenizer.decode_token(tok);
+            let piece = utf8.push_token(&tokenizer, tok);
+            if piece.is_empty() {
+                return;
+            }
             if opts.as_json {
                 collected.push_str(&piece);
             } else {
@@ -723,6 +742,15 @@ fn run_generate(args: &[String]) {
         },
     ) {
         Ok((_, stats)) => {
+            let tail = utf8.flush();
+            if !tail.is_empty() {
+                if opts.as_json {
+                    collected.push_str(&tail);
+                } else {
+                    print!("{tail}");
+                    let _ = io::stdout().flush();
+                }
+            }
             if opts.as_json {
                 println!(
                     "{{\"architecture\":\"{}\",\"prompt\":\"{}\",\"output\":\"{}\",\"weight_bytes\":{weights_bytes},\"prompt_tokens\":{},\"generated_tokens\":{},\"prefill_secs\":{:.6},\"decode_secs\":{:.6},\"elapsed_secs\":{:.6},\"pp_tokens_per_sec\":{:.4},\"tg_tokens_per_sec\":{:.4},\"tokens_per_sec\":{:.4}}}",
@@ -796,13 +824,14 @@ fn run_chat(args: &[String]) {
         } else {
             prompt.to_string()
         };
-        let prompt_tokens = tokenizer.encode(&formatted, tokenizer.bos_id.is_some());
+        let prompt_tokens = tokenizer.encode(&formatted, tokenizer.should_add_bos());
         if !opts.chat_mode && chat_template == ChatTemplate::Raw {
             print!("{prompt}");
         }
         let _ = io::stdout().flush();
 
         let mut reply = String::new();
+        let mut utf8 = Utf8StreamDecoder::new();
         match generate_tokens_with_control(
             &mut model,
             &mut sampler,
@@ -811,13 +840,21 @@ fn run_chat(args: &[String]) {
             &stop_ids,
             None,
             |tok| {
-                let piece = tokenizer.decode_token(tok);
+                let piece = utf8.push_token(&tokenizer, tok);
+                if piece.is_empty() {
+                    return;
+                }
                 reply.push_str(&piece);
                 print!("{piece}");
                 let _ = io::stdout().flush();
             },
         ) {
             Ok((_, stats)) => {
+                let tail = utf8.flush();
+                if !tail.is_empty() {
+                    reply.push_str(&tail);
+                    print!("{tail}");
+                }
                 if opts.chat_mode || chat_template != ChatTemplate::Raw {
                     history.push(ChatMessage::assistant(reply));
                 }
@@ -950,9 +987,34 @@ fn pause_before_exit() {
 
 fn run_default_launch() {
     let models_dir = default_models_dir_next_to_exe();
-    if let Err(err) = nyrak::server::serve_studio_with_options(8787, models_dir, true, true) {
-        eprintln!("failed to start Nyrak Studio: {err}");
+    if let Err(err) = run_tui(models_dir) {
+        eprintln!("failed to start Nyrak TUI: {err}");
         pause_before_exit();
+        std::process::exit(1);
+    }
+}
+
+fn run_tui_cmd(args: &[String]) {
+    let mut models_dir = default_models_dir_next_to_exe();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--models" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --models");
+                    std::process::exit(1);
+                });
+                models_dir = std::path::PathBuf::from(v);
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown tui option: {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Err(err) = run_tui(models_dir) {
+        eprintln!("failed to start Nyrak TUI: {err}");
         std::process::exit(1);
     }
 }
@@ -1015,6 +1077,17 @@ fn run_ui(args: &[String]) {
                         })
                         .max(1),
                 );
+                i += 2;
+            }
+            "--kv-type" => {
+                let v = args.get(i + 1).unwrap_or_else(|| {
+                    eprintln!("missing value for --kv-type");
+                    std::process::exit(1);
+                });
+                opts.kv_type = KvCacheType::parse(v).unwrap_or_else(|| {
+                    eprintln!("invalid --kv-type '{v}' (use f32 | f16 | q8_0)");
+                    std::process::exit(1);
+                });
                 i += 2;
             }
             "--open" => {
@@ -1110,6 +1183,7 @@ fn main() {
         Some("doctor") => run_doctor(&args[2..]),
         Some("quantize") => run_quantize(&args[2..]),
         Some("autotune") => run_autotune(&args[2..]),
+        Some("tui") => run_tui_cmd(&args[2..]),
         Some("ui") | Some("serve") => run_ui(&args[2..]),
         Some("run") => run_generate(&args[2..]),
         Some("speculate") => run_speculate(&args[2..]),

@@ -759,7 +759,8 @@ impl GgufFile {
         }
     }
 
-    /// Reads a 2D extended GGML tensor (`Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_XS`) directly packed in RAM.
+    /// Reads a 2D extended GGML tensor (`Q4_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_XS`) directly packed in RAM
+    /// — **zero-copy over OS `mmap`** when loaded from disk!
     pub fn read_tensor_ext_matrix(&self, name: &str) -> Result<crate::quants_ext::ExtQuantMatrix> {
         let info = self
             .tensor_info(name)
@@ -776,6 +777,30 @@ impl GgufFile {
         }
         let cols = info.dims[0] as usize;
         let rows = info.dims[1] as usize;
+        if let GgufBacking::Mapped(mmap) = &self.backing {
+            let size = info.byte_size()?.ok_or(NyrakError::Unsupported(
+                "tensor byte size is unknown for this GGML type",
+            ))?;
+            let rel = usize::try_from(info.offset).map_err(|_| NyrakError::InvalidData {
+                context: "GgufFile::read_tensor_ext_matrix",
+                message: format!("tensor '{name}' offset exceeds usize"),
+            })?;
+            let start = self
+                .data_offset
+                .checked_add(rel)
+                .ok_or_else(|| NyrakError::InvalidData {
+                    context: "GgufFile::read_tensor_ext_matrix",
+                    message: format!("tensor '{name}' start offset overflow"),
+                })?;
+            return crate::quants_ext::ExtQuantMatrix::from_mmap_slice(
+                info.dtype,
+                mmap.clone(),
+                start,
+                size,
+                rows,
+                cols,
+            );
+        }
         let raw = self.tensor_bytes(name)?;
         crate::quants_ext::ExtQuantMatrix::from_raw_bytes(info.dtype, raw, rows, cols)
     }

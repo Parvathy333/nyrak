@@ -7,11 +7,12 @@ use crate::doctor::{escape_json, HostInfo, PreflightReport};
 use crate::error::{NyrakError, Result};
 use crate::generate::generate_tokens_with_control;
 use crate::gguf::GgufFile;
+use crate::kv_cache::KvCacheType;
 use crate::model::Model;
 use crate::registry::{load_model_auto, load_model_auto_with_ctx, LoadedModel};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::speculate::generate_speculative;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Tokenizer, Utf8StreamDecoder};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,6 +40,7 @@ pub struct ServerOptions {
     pub open_browser: bool,
     pub api_key: Option<String>,
     pub max_context_len: Option<usize>,
+    pub kv_type: KvCacheType,
 }
 
 impl Default for ServerOptions {
@@ -51,6 +53,7 @@ impl Default for ServerOptions {
             open_browser: false,
             api_key: None,
             max_context_len: None,
+            kv_type: KvCacheType::F32,
         }
     }
 }
@@ -59,6 +62,7 @@ struct CachedModel {
     filename: String,
     threads: usize,
     ctx_cap: Option<usize>,
+    kv_type: KvCacheType,
     model: LoadedModel<CpuBackend>,
     tokenizer: Tokenizer,
     chat_template: ChatTemplate,
@@ -69,6 +73,7 @@ struct SharedConfig {
     models_dir: PathBuf,
     api_key: Option<String>,
     default_ctx_cap: Option<usize>,
+    default_kv_type: KvCacheType,
     cancel_flag: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
 }
@@ -209,6 +214,7 @@ pub fn serve_studio_configured(opts: ServerOptions) -> Result<()> {
         models_dir: opts.models_dir,
         api_key: opts.api_key,
         default_ctx_cap: opts.max_context_len,
+        default_kv_type: opts.kv_type,
         cancel_flag: Arc::new(AtomicBool::new(false)),
         busy: Arc::new(AtomicBool::new(false)),
     });
@@ -620,8 +626,10 @@ fn ensure_loaded<'a>(
     filename: &str,
     threads: usize,
     ctx_cap: Option<usize>,
+    kv_type: Option<KvCacheType>,
 ) -> Result<&'a mut CachedModel> {
     let effective_ctx = ctx_cap.or(cfg.default_ctx_cap);
+    let effective_kv = kv_type.unwrap_or(cfg.default_kv_type);
     let needs_reload = match &state.cached {
         Some(c) => c.filename != filename || c.threads != threads || c.ctx_cap != effective_ctx,
         None => true,
@@ -637,17 +645,24 @@ fn ensure_loaded<'a>(
             .and_then(|v| v.as_str());
         let chat_template = ChatTemplate::detect(tpl_meta, arch);
         let stop_ids = tokenizer.stop_token_ids();
-        let model =
+        let mut model =
             load_model_auto_with_ctx(&gguf, CpuBackend::new(threads), None, effective_ctx)?;
+        model.set_kv_type(effective_kv);
         state.cached = Some(CachedModel {
             filename: filename.to_owned(),
             threads,
             ctx_cap: effective_ctx,
+            kv_type: effective_kv,
             model,
             tokenizer,
             chat_template,
             stop_ids,
         });
+    } else if let Some(c) = state.cached.as_mut() {
+        if c.kv_type != effective_kv {
+            c.model.set_kv_type(effective_kv);
+            c.kv_type = effective_kv;
+        }
     }
     Ok(state.cached.as_mut().expect("cached model just loaded"))
 }
@@ -706,10 +721,11 @@ fn handle_generate(
         .get("ctx")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0);
+    let kv_type = fields.get("kv_type").and_then(|v| KvCacheType::parse(v));
     let cancel_flag = Arc::clone(&cfg.cancel_flag);
     cancel_flag.store(false, Ordering::Release);
 
-    let cached = match ensure_loaded(cfg, state, filename, threads, ctx_cap) {
+    let cached = match ensure_loaded(cfg, state, filename, threads, ctx_cap, kv_type) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("{{\"error\":\"{}\"}}", escape_json(&err.to_string()));
@@ -733,7 +749,7 @@ fn handle_generate(
 
     let prompt_tokens = cached
         .tokenizer
-        .encode(&formatted_prompt, cached.tokenizer.bos_id.is_some());
+        .encode(&formatted_prompt, cached.tokenizer.should_add_bos());
     let min_p = fields
         .get("min_p")
         .and_then(|v| v.parse::<f32>().ok())
@@ -776,6 +792,7 @@ fn handle_generate(
     );
 
     let mut client_gone = false;
+    let mut utf8 = Utf8StreamDecoder::new();
     let res = generate_tokens_with_control(
         &mut cached.model,
         &mut sampler,
@@ -787,7 +804,10 @@ fn handle_generate(
             if client_gone {
                 return;
             }
-            let piece = cached.tokenizer.decode_token(tok);
+            let piece = utf8.push_token(&cached.tokenizer, tok);
+            if piece.is_empty() {
+                return;
+            }
             let data = format!("{{\"text\":\"{}\"}}", escape_json(&piece));
             if write_sse_event(writer, "token", &data).is_err() {
                 client_gone = true;
@@ -795,6 +815,11 @@ fn handle_generate(
             }
         },
     );
+    let tail = utf8.flush();
+    if !tail.is_empty() && !client_gone {
+        let data = format!("{{\"text\":\"{}\"}}", escape_json(&tail));
+        let _ = write_sse_event(writer, "token", &data);
+    }
 
     match res {
         Ok((_, stats)) => {
@@ -948,11 +973,12 @@ fn handle_chat(
         .get("ctx")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0);
+    let kv_type = fields.get("kv_type").and_then(|v| KvCacheType::parse(v));
 
     let cancel_flag = Arc::clone(&cfg.cancel_flag);
     cancel_flag.store(false, Ordering::Release);
 
-    let cached = match ensure_loaded(cfg, state, filename, threads, ctx_cap) {
+    let cached = match ensure_loaded(cfg, state, filename, threads, ctx_cap, kv_type) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("{{\"error\":\"{}\"}}", escape_json(&err.to_string()));
@@ -964,7 +990,7 @@ fn handle_chat(
     let formatted_prompt = chosen_tpl.format_messages(&messages);
     let prompt_tokens = cached
         .tokenizer
-        .encode(&formatted_prompt, cached.tokenizer.bos_id.is_some());
+        .encode(&formatted_prompt, cached.tokenizer.should_add_bos());
     let ctx_len = cached.model.config().context_len;
     if prompt_tokens.len() > ctx_len {
         let msg = format!(
@@ -999,6 +1025,7 @@ fn handle_chat(
     );
 
     let mut client_gone = false;
+    let mut utf8 = Utf8StreamDecoder::new();
     let res = generate_tokens_with_control(
         &mut cached.model,
         &mut sampler,
@@ -1010,7 +1037,10 @@ fn handle_chat(
             if client_gone {
                 return;
             }
-            let piece = cached.tokenizer.decode_token(tok);
+            let piece = utf8.push_token(&cached.tokenizer, tok);
+            if piece.is_empty() {
+                return;
+            }
             let data = format!("{{\"text\":\"{}\"}}", escape_json(&piece));
             if write_sse_event(writer, "token", &data).is_err() {
                 client_gone = true;
@@ -1018,6 +1048,11 @@ fn handle_chat(
             }
         },
     );
+    let tail = utf8.flush();
+    if !tail.is_empty() && !client_gone {
+        let data = format!("{{\"text\":\"{}\"}}", escape_json(&tail));
+        let _ = write_sse_event(writer, "token", &data);
+    }
 
     let stopped = cancel_flag.load(Ordering::Acquire);
     match res {
@@ -1125,10 +1160,11 @@ fn handle_openai_chat(
         .get("ctx")
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0);
+    let kv_type = fields.get("kv_type").and_then(|v| KvCacheType::parse(v));
     let cancel_flag = Arc::clone(&cfg.cancel_flag);
     cancel_flag.store(false, Ordering::Release);
 
-    let cached = match ensure_loaded(cfg, state, &model_name, threads, ctx_cap) {
+    let cached = match ensure_loaded(cfg, state, &model_name, threads, ctx_cap, kv_type) {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("{{\"error\":{{\"message\":\"{}\"}}}}", escape_json(&err.to_string()));
@@ -1140,7 +1176,7 @@ fn handle_openai_chat(
     let prompt = chosen_tpl.format_messages(&messages);
     let prompt_tokens = cached
         .tokenizer
-        .encode(&prompt, cached.tokenizer.bos_id.is_some());
+        .encode(&prompt, cached.tokenizer.should_add_bos());
     let mut sampler = Sampler::new(SamplerConfig {
         temperature,
         top_k,
@@ -1153,6 +1189,7 @@ fn handle_openai_chat(
     if stream {
         write_sse_headers(writer)?;
         let mut client_gone = false;
+        let mut utf8 = Utf8StreamDecoder::new();
         let _ = generate_tokens_with_control(
             &mut cached.model,
             &mut sampler,
@@ -1164,7 +1201,10 @@ fn handle_openai_chat(
                 if client_gone {
                     return;
                 }
-                let piece = cached.tokenizer.decode_token(tok);
+                let piece = utf8.push_token(&cached.tokenizer, tok);
+                if piece.is_empty() {
+                    return;
+                }
                 let chunk = format!(
                     "{{\"id\":\"nyrak-chat\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
                     escape_json(&model_name),
@@ -1178,12 +1218,22 @@ fn handle_openai_chat(
                 }
             },
         );
+        let tail = utf8.flush();
+        if !tail.is_empty() && !client_gone {
+            let chunk = format!(
+                "{{\"id\":\"nyrak-chat\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}",
+                escape_json(&model_name),
+                escape_json(&tail)
+            );
+            let _ = writer.write_all(format!("data: {chunk}\n\n").as_bytes());
+        }
         let _ = writer.write_all(b"data: [DONE]\n\n");
         let _ = writer.flush();
         return Ok(());
     }
 
     let mut content = String::new();
+    let mut utf8 = Utf8StreamDecoder::new();
     let res = generate_tokens_with_control(
         &mut cached.model,
         &mut sampler,
@@ -1192,9 +1242,10 @@ fn handle_openai_chat(
         &cached.stop_ids,
         Some(&cancel_flag),
         |tok| {
-            content.push_str(&cached.tokenizer.decode_token(tok));
+            content.push_str(&utf8.push_token(&cached.tokenizer, tok));
         },
     );
+    content.push_str(&utf8.flush());
     match res {
         Ok((_, stats)) => {
             let payload = format!(
@@ -1278,10 +1329,11 @@ fn handle_speculate(writer: &mut TcpStream, cfg: &SharedConfig, body: &[u8]) -> 
     let mut draft = load_model_auto(&draft_gguf, CpuBackend::new(threads), None)?;
     let mut target = load_model_auto(&target_gguf, CpuBackend::new(threads), None)?;
 
-    let prompt_tokens = tokenizer.encode(&prompt, tokenizer.bos_id.is_some());
+    let prompt_tokens = tokenizer.encode(&prompt, tokenizer.should_add_bos());
     write_sse_headers(writer)?;
 
     let mut client_gone = false;
+    let mut utf8 = Utf8StreamDecoder::new();
     let res = generate_speculative(
         &mut draft,
         &mut target,
@@ -1293,13 +1345,21 @@ fn handle_speculate(writer: &mut TcpStream, cfg: &SharedConfig, body: &[u8]) -> 
             if client_gone {
                 return;
             }
-            let piece = tokenizer.decode_token(tok);
+            let piece = utf8.push_token(&tokenizer, tok);
+            if piece.is_empty() {
+                return;
+            }
             let data = format!("{{\"text\":\"{}\"}}", escape_json(&piece));
             if write_sse_event(writer, "token", &data).is_err() {
                 client_gone = true;
             }
         },
     );
+    let tail = utf8.flush();
+    if !tail.is_empty() && !client_gone {
+        let data = format!("{{\"text\":\"{}\"}}", escape_json(&tail));
+        let _ = write_sse_event(writer, "token", &data);
+    }
 
     match res {
         Ok((_, stats)) => {

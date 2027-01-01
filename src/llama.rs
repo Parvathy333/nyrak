@@ -202,6 +202,53 @@ impl WeightMatrix {
 
     /// Computes `y_batch[b, r] = dot(W[r], x_batch[b])` reusing each weight row across `b_len` tokens.
     ///
+    /// Computes a slice of output rows `[row_start..row_start+y.len()]` reusing pre-quantized activations.
+    #[inline]
+    pub fn matvec_preq_rows(
+        &self,
+        row_start: usize,
+        x: &[f32],
+        x_q8: Option<&PreQuantQ8>,
+        y: &mut [f32],
+    ) -> Result<()> {
+        match (self, x_q8) {
+            (Self::F32 { data, cols, .. }, _) => {
+                for (i, out) in y.iter_mut().enumerate() {
+                    let r = row_start + i;
+                    let row = &data[r * cols..(r + 1) * cols];
+                    *out = crate::backend::simd::dot_f32_fast(row, x);
+                }
+                Ok(())
+            }
+            (Self::Q8_0(m), Some(q)) => {
+                crate::quant::matvec_q8_0_range(m, &q.blocks, row_start, y);
+                Ok(())
+            }
+            (Self::Q4_0(m), Some(q)) => {
+                crate::quant::matvec_q4_0_range_fast(m, &q.blocks, &q.sums, row_start, y);
+                Ok(())
+            }
+            (Self::Q4K(m), Some(q)) => {
+                crate::quant::matvec_q4_k_range_fast(m, &q.blocks, &q.sums, row_start, y);
+                Ok(())
+            }
+            (Self::Q6K(m), Some(q)) => {
+                crate::quant::matvec_q6_k_range(m, &q.blocks, row_start, y);
+                Ok(())
+            }
+            (Self::Ext(m), _) => {
+                for (i, out) in y.iter_mut().enumerate() {
+                    *out = m.dot_row_f32(row_start + i, x);
+                }
+                Ok(())
+            }
+            _ => Err(NyrakError::InvalidData {
+                context: "WeightMatrix::matvec_preq_rows",
+                message: "missing pre-quantized activations for quantized matrix".to_string(),
+            }),
+        }
+    }
+
     /// Keeps each weight row hot in L1/L2 cache during prompt prefill (`b_len`x fewer DRAM reads).
     pub fn matbatch_preq<B: Backend>(
         &self,
@@ -427,14 +474,35 @@ impl MoeFfnWeights {
     }
 }
 
-/// Optional per-layer extensions for Qwen2/3, Gemma1/2/3, Phi-3/4, and MoE models.
+/// Weights for a Liquid AI LFM2 / LFM2.5 `shortconv` mixer block.
+///
+/// Computes:
+/// - `[B, C, x] = in_proj(h)` (`[3 * hidden, hidden]`)
+/// - Depthwise causal `conv1d` over `B * x` with kernel `conv_weight` (`[l_cache, hidden]` or `[hidden, l_cache]`)
+/// - `out = out_proj(C * conv_out)` (`[hidden, hidden]`)
+#[derive(Debug, Clone)]
+pub struct ShortConvWeights {
+    pub in_proj: WeightMatrix,
+    /// Flattened `[hidden, l_cache]` row-major depthwise convolution taps.
+    pub conv_weight: Vec<f32>,
+    pub out_proj: WeightMatrix,
+    pub l_cache: usize,
+}
+
+impl ShortConvWeights {
+    pub fn byte_size(&self) -> usize {
+        self.in_proj.byte_size() + self.conv_weight.len() * 4 + self.out_proj.byte_size()
+    }
+}
+
+/// Optional per-layer extensions for Qwen2/3, Gemma1/2/3, Phi-3/4, LFM2/LFM2.5 (`shortconv`), and MoE models.
 #[derive(Debug, Clone, Default)]
 pub struct LlamaLayerExtras {
     pub q_bias: Option<Vec<f32>>,
     pub k_bias: Option<Vec<f32>>,
     pub v_bias: Option<Vec<f32>>,
     pub o_bias: Option<Vec<f32>>,
-    /// Per-head RMSNorm weights `[head_dim]` (Qwen3, Gemma3).
+    /// Per-head RMSNorm weights `[head_dim]` (Qwen3, Gemma3, LFM2/LFM2.5).
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
     /// Post-attention & post-FFN RMSNorm weights `[hidden_dim]` (Gemma2, Gemma3).
@@ -446,6 +514,8 @@ pub struct LlamaLayerExtras {
     pub rope_theta: Option<f32>,
     /// Optional sparse MoE FFN replacing dense `w_gate`/`w_up`/`w_down`.
     pub moe: Option<MoeFfnWeights>,
+    /// Optional LFM2 / LFM2.5 `shortconv` mixer replacing GQA attention for this layer.
+    pub shortconv: Option<ShortConvWeights>,
 }
 
 impl LlamaLayerExtras {
@@ -460,6 +530,7 @@ impl LlamaLayerExtras {
             + opt_vec(&self.post_attn_norm)
             + opt_vec(&self.post_ffw_norm)
             + self.moe.as_ref().map(|m| m.byte_size()).unwrap_or(0)
+            + self.shortconv.as_ref().map(|s| s.byte_size()).unwrap_or(0)
     }
 }
 
@@ -558,9 +629,17 @@ struct LlamaState {
     moe_up: Vec<f32>,
     moe_tmp: Vec<f32>,
     moe_logits: Vec<f32>,
+    moe_scores: Vec<f32>,
+    moe_order: Vec<usize>,
+    norm_tmp: Vec<f32>,
+    sc_bcx: Vec<f32>,
+    sc_y: Vec<f32>,
     scores: Vec<f32>,
     xb_q8: PreQuantQ8,
-    kv_cache: Vec<LayerKvCache>,
+    /// KV cache allocated **only** for attention layers (`None` for shortconv layers!).
+    kv_cache: Vec<Option<LayerKvCache>>,
+    /// Rolling `[l_cache - 1, hidden_dim]` ring buffer allocated **only** for shortconv layers.
+    shortconv_state: Vec<Option<Vec<f32>>>,
     kv_type: KvCacheType,
     /// Precomputed RoPE cos/sin table for `[context_len, rope_dim / 2]` (global theta).
     rope_cos: Vec<f32>,
@@ -570,6 +649,7 @@ struct LlamaState {
 impl LlamaState {
     fn new(
         cfg: &ModelConfig,
+        layers: &[LlamaLayerWeights],
         head_dim: usize,
         rope_dim: usize,
         max_moe_ffn: usize,
@@ -590,8 +670,30 @@ impl LlamaState {
                 rope_sin.push(s);
             }
         }
-        let kv_cache = (0..cfg.num_layers)
-            .map(|_| LayerKvCache::new(kv_type, cfg.context_len, cfg.num_kv_heads, head_dim))
+        let has_shortconv = layers.iter().any(|l| l.extras.shortconv.is_some());
+        let kv_cache = layers
+            .iter()
+            .map(|l| {
+                if l.extras.shortconv.is_some() {
+                    None
+                } else {
+                    Some(LayerKvCache::new(
+                        kv_type,
+                        cfg.context_len,
+                        cfg.num_kv_heads,
+                        head_dim,
+                    ))
+                }
+            })
+            .collect();
+        let shortconv_state = layers
+            .iter()
+            .map(|l| {
+                l.extras.shortconv.as_ref().map(|sc| {
+                    let keep = sc.l_cache.saturating_sub(1);
+                    vec![0.0f32; keep * cfg.hidden_dim]
+                })
+            })
             .collect();
         Self {
             x: vec![0.0; cfg.hidden_dim],
@@ -607,9 +709,15 @@ impl LlamaState {
             moe_up: vec![0.0; max_moe_ffn],
             moe_tmp: vec![0.0; cfg.hidden_dim],
             moe_logits: vec![0.0; max_experts],
+            moe_scores: vec![0.0; max_experts],
+            moe_order: Vec::with_capacity(max_experts),
+            norm_tmp: vec![0.0; head_dim.max(cfg.hidden_dim)],
+            sc_bcx: if has_shortconv { vec![0.0; 3 * cfg.hidden_dim] } else { Vec::new() },
+            sc_y: if has_shortconv { vec![0.0; cfg.hidden_dim] } else { Vec::new() },
             scores: vec![0.0; cfg.context_len],
             xb_q8: PreQuantQ8::default(),
             kv_cache,
+            shortconv_state,
             kv_type,
             rope_cos,
             rope_sin,
@@ -621,18 +729,77 @@ impl LlamaState {
             return;
         }
         self.kv_type = kv_type;
-        self.kv_cache = (0..cfg.num_layers)
-            .map(|_| LayerKvCache::new(kv_type, cfg.context_len, cfg.num_kv_heads, head_dim))
-            .collect();
+        for slot in &mut self.kv_cache {
+            if slot.is_some() {
+                *slot = Some(LayerKvCache::new(
+                    kv_type,
+                    cfg.context_len,
+                    cfg.num_kv_heads,
+                    head_dim,
+                ));
+            }
+        }
     }
 
     fn kv_cache_bytes(&self) -> usize {
-        self.kv_cache.iter().map(|c| c.byte_size()).sum()
+        let kv: usize = self
+            .kv_cache
+            .iter()
+            .filter_map(|c| c.as_ref().map(|x| x.byte_size()))
+            .sum();
+        let sc: usize = self
+            .shortconv_state
+            .iter()
+            .filter_map(|s| s.as_ref().map(|v| v.len() * 4))
+            .sum();
+        kv + sc
     }
 
     fn reset(&mut self) {
-        // Zero-cost reset: causal attention only reads indices `0..=pos` written during the current run.
+        // Attention KV cache reset is zero-cost (causal attention only reads 0..=pos).
+        // Shortconv rolling buffers must be zeroed between independent prompts.
+        for s in self.shortconv_state.iter_mut().flatten() {
+            s.fill(0.0);
+        }
     }
+}
+
+/// Executes one token step of an LFM2 / LFM2.5 `shortconv` mixer block.
+#[inline]
+fn run_shortconv_step<B: Backend>(
+    backend: &B,
+    sc: &ShortConvWeights,
+    conv_state: &mut [f32],
+    xb: &[f32],
+    bcx_buf: &mut [f32],
+    y_buf: &mut [f32],
+    out: &mut [f32],
+) -> Result<()> {
+    let dim = xb.len();
+    let l = sc.l_cache;
+    sc.in_proj.matvec(backend, xb, bcx_buf)?;
+    let (b_vec, rest) = bcx_buf.split_at(dim);
+    let (c_vec, x_vec) = rest.split_at(dim);
+    let keep = l.saturating_sub(1);
+
+    for d in 0..dim {
+        let bx = b_vec[d] * x_vec[d];
+        let taps = &sc.conv_weight[d * l..(d + 1) * l];
+        let mut acc = 0.0f32;
+        for k in 0..keep {
+            acc += conv_state[k * dim + d] * taps[k];
+        }
+        acc += bx * taps[keep];
+        // Roll state left and insert current `bx` at the newest slot.
+        if keep > 0 {
+            for k in 0..keep - 1 {
+                conv_state[k * dim + d] = conv_state[(k + 1) * dim + d];
+            }
+            conv_state[(keep - 1) * dim + d] = bx;
+        }
+        y_buf[d] = c_vec[d] * acc;
+    }
+    sc.out_proj.matvec(backend, y_buf, out)
 }
 
 /// Applies RoPE using a precomputed `(cos, sin)` row for `pos` (zero `powf` / `sin_cos` overhead).
@@ -748,6 +915,7 @@ pub(crate) fn apply_rope_with_dim(
 }
 
 /// Runs a sparse Mixture-of-Experts FFN step (shared by `LlamaModel` and `DeepSeek2Model`).
+/// Pre-quantizes `x` to `Q8_0` ONCE and reuses across router + all active experts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_moe_ffn<B: Backend>(
     backend: &B,
@@ -760,20 +928,63 @@ pub(crate) fn run_moe_ffn<B: Backend>(
     tmp_buf: &mut [f32],
     logits_buf: &mut [f32],
 ) -> Result<()> {
+    let mut scores = vec![0.0f32; moe.num_experts];
+    let mut order = Vec::with_capacity(moe.num_experts);
+    let mut x_q8 = PreQuantQ8::default();
+    run_moe_ffn_cached(
+        backend,
+        moe,
+        activation,
+        x,
+        out,
+        gate_buf,
+        up_buf,
+        tmp_buf,
+        logits_buf,
+        &mut scores,
+        &mut order,
+        &mut x_q8,
+    )
+}
+
+/// Zero-allocation, pre-quantized MoE FFN step reusing caller-owned scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_moe_ffn_cached<B: Backend>(
+    backend: &B,
+    moe: &MoeFfnWeights,
+    activation: FfnActivation,
+    x: &[f32],
+    out: &mut [f32],
+    gate_buf: &mut [f32],
+    up_buf: &mut [f32],
+    tmp_buf: &mut [f32],
+    logits_buf: &mut [f32],
+    scores_buf: &mut [f32],
+    order: &mut Vec<usize>,
+    x_q8: &mut PreQuantQ8,
+) -> Result<()> {
     let n_exp = moe.num_experts;
     let top_k = moe.top_k.min(n_exp);
     let mdim = moe.moe_ffn_dim;
     let dim = x.len();
 
+    let can_preq = dim % 32 == 0;
+    let q8_opt = if can_preq {
+        backend.quantize_q8(x, x_q8)?;
+        Some(&*x_q8)
+    } else {
+        None
+    };
+
     let logits = &mut logits_buf[..n_exp];
-    moe.router.matvec(backend, x, logits)?;
+    moe.router.matvec_preq(backend, x, q8_opt, logits)?;
 
     // Convert router logits to routing scores (softmax or sigmoid).
-    let mut scores = vec![0.0f32; n_exp];
+    let scores = &mut scores_buf[..n_exp];
     match moe.scoring {
         MoeScoring::Softmax => {
             scores.copy_from_slice(logits);
-            backend.softmax(&mut scores)?;
+            backend.softmax(scores)?;
         }
         MoeScoring::Sigmoid => {
             for i in 0..n_exp {
@@ -782,8 +993,9 @@ pub(crate) fn run_moe_ffn<B: Backend>(
         }
     }
 
-    // Apply optional auxiliary-loss-free selection bias (DeepSeek-V3/R1) for top-k ranking only.
-    let mut order: Vec<usize> = (0..n_exp).collect();
+    // Apply optional auxiliary-loss-free selection bias (DeepSeek-V3/R1, LFM2.5) for top-k ranking only.
+    order.clear();
+    order.extend(0..n_exp);
     order.sort_by(|&a, &b| {
         let sa = scores[a] + moe.router_bias.as_ref().map(|r| r[a]).unwrap_or(0.0);
         let sb = scores[b] + moe.router_bias.as_ref().map(|r| r[b]).unwrap_or(0.0);
@@ -792,7 +1004,7 @@ pub(crate) fn run_moe_ffn<B: Backend>(
     order.truncate(top_k);
 
     let mut weight_sum = 0.0f32;
-    for &idx in &order {
+    for &idx in order.iter() {
         weight_sum += scores[idx];
     }
     let norm_denom = if moe.norm_weights && weight_sum > 0.0 {
@@ -802,12 +1014,12 @@ pub(crate) fn run_moe_ffn<B: Backend>(
     };
 
     out.fill(0.0);
-    for &idx in &order {
+    for &idx in order.iter() {
         let w = (scores[idx] / norm_denom) * moe.weights_scale;
         let g = &mut gate_buf[..mdim];
         let u = &mut up_buf[..mdim];
-        moe.w_gate_exps[idx].matvec(backend, x, g)?;
-        moe.w_up_exps[idx].matvec(backend, x, u)?;
+        moe.w_gate_exps[idx].matvec_preq(backend, x, q8_opt, g)?;
+        moe.w_up_exps[idx].matvec_preq(backend, x, q8_opt, u)?;
         apply_activation(g, activation, backend);
         for i in 0..mdim {
             g[i] *= u[i];
@@ -1059,6 +1271,7 @@ impl<B: Backend> LlamaModel<B> {
         let rope_dim = options.rope_dim.unwrap_or(head_dim);
         let state = LlamaState::new(
             &config,
+            &weights.layers,
             head_dim,
             rope_dim,
             max_moe_ffn,
@@ -1127,7 +1340,8 @@ impl<B: Backend> LlamaModel<B> {
         let is_gemma2 = p == "gemma2";
         let is_gemma3 = p == "gemma3";
         let is_phi = matches!(p.as_str(), "phi3" | "phi4");
-        let is_moe_arch = matches!(p.as_str(), "mixtral" | "qwen2moe" | "qwen3moe");
+        let is_lfm = matches!(p.as_str(), "lfm2moe" | "lfm2");
+        let is_moe_arch = matches!(p.as_str(), "mixtral" | "qwen2moe" | "qwen3moe" | "lfm2moe");
 
         let get_opt_usize = |suffix: &str| -> Option<usize> {
             gguf.metadata
@@ -1193,7 +1407,27 @@ impl<B: Backend> LlamaModel<B> {
                 hidden_dim / num_heads
             }
         };
-        let num_kv_heads = get_opt_usize("attention.head_count_kv").unwrap_or(num_heads);
+        // Support per-layer `attention.head_count_kv` arrays (LFM2 / LFM2.5: 0 = shortconv, >0 = GQA).
+        let kv_heads_arr: Option<Vec<usize>> = gguf
+            .metadata
+            .get(&format!("{prefix}.attention.head_count_kv"))
+            .and_then(|v| match v {
+                crate::gguf::GgufValue::Array(items) => Some(
+                    items
+                        .iter()
+                        .map(|x| x.as_u64().unwrap_or(0) as usize)
+                        .collect(),
+                ),
+                _ => None,
+            });
+        let num_kv_heads = if let Some(arr) = &kv_heads_arr {
+            arr.iter()
+                .copied()
+                .find(|&h| h > 0)
+                .unwrap_or(num_heads)
+        } else {
+            get_opt_usize("attention.head_count_kv").unwrap_or(num_heads)
+        };
         if num_kv_heads == 0 || num_heads % num_kv_heads != 0 {
             return Err(NyrakError::InvalidData {
                 context: "LlamaModel::from_gguf_with_prefix",
@@ -1202,6 +1436,7 @@ impl<B: Backend> LlamaModel<B> {
                 ),
             });
         }
+        let l_cache = get_opt_usize("shortconv.l_cache").unwrap_or(3);
 
         let trained_ctx = get_opt_usize("context_length").unwrap_or(2048);
         let context_len = match max_context_len {
@@ -1233,7 +1468,16 @@ impl<B: Backend> LlamaModel<B> {
         let kv_dim = num_kv_heads * head_dim;
 
         let token_emb = load_matrix_from_gguf(gguf, "token_embd.weight", vocab_size, hidden_dim)?;
-        let output_norm = gguf.read_tensor_as_f32("output_norm.weight")?;
+        let output_norm = if gguf.tensor_info("output_norm.weight").is_some() {
+            gguf.read_tensor_as_f32("output_norm.weight")?
+        } else if gguf.tensor_info("token_embd_norm.weight").is_some() {
+            gguf.read_tensor_as_f32("token_embd_norm.weight")?
+        } else {
+            return Err(NyrakError::InvalidData {
+                context: "LlamaModel::from_gguf_with_prefix",
+                message: "missing 'output_norm.weight' (and fallback 'token_embd_norm.weight')".to_string(),
+            });
+        };
         let (output, tie_embeddings) = if gguf.tensor_info("output.weight").is_some() {
             (
                 Some(load_matrix_from_gguf(gguf, "output.weight", vocab_size, hidden_dim)?),
@@ -1248,58 +1492,112 @@ impl<B: Backend> LlamaModel<B> {
             let attn_norm = gguf.read_tensor_as_f32(&format!("blk.{i}.attn_norm.weight"))?;
             let ffn_norm = gguf.read_tensor_as_f32(&format!("blk.{i}.ffn_norm.weight"))?;
 
-            // Q/K/V weights: separate tensors OR fused `blk.i.attn_qkv.weight` (Phi-3/4).
-            let qkv_name = format!("blk.{i}.attn_qkv.weight");
-            let (wq, wk, wv, q_bias, k_bias, v_bias) =
-                if gguf.tensor_info(&format!("blk.{i}.attn_q.weight")).is_some() {
-                    (
-                        load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_q.weight"), q_dim, hidden_dim)?,
-                        load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_k.weight"), kv_dim, hidden_dim)?,
-                        load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_v.weight"), kv_dim, hidden_dim)?,
-                        load_optional_vec(gguf, &format!("blk.{i}.attn_q.bias"))?,
-                        load_optional_vec(gguf, &format!("blk.{i}.attn_k.bias"))?,
-                        load_optional_vec(gguf, &format!("blk.{i}.attn_v.bias"))?,
-                    )
-                } else if gguf.tensor_info(&qkv_name).is_some() {
-                    let total_qkv = q_dim + 2 * kv_dim;
-                    let wq = gguf.read_tensor_row_slice(&qkv_name, total_qkv, hidden_dim, 0, q_dim)?;
-                    let wk = gguf.read_tensor_row_slice(&qkv_name, total_qkv, hidden_dim, q_dim, kv_dim)?;
-                    let wv = gguf.read_tensor_row_slice(
-                        &qkv_name,
-                        total_qkv,
-                        hidden_dim,
-                        q_dim + kv_dim,
-                        kv_dim,
-                    )?;
-                    let fused_bias = load_optional_vec(gguf, &format!("blk.{i}.attn_qkv.bias"))?;
-                    let (qb, kb, vb) = if let Some(b) = fused_bias {
-                        if b.len() != total_qkv {
-                            return Err(NyrakError::ShapeMismatch {
-                                context: "LlamaModel::from_gguf_with_prefix",
-                                expected: format!("attn_qkv.bias len {total_qkv}"),
-                                got: format!("len {}", b.len()),
-                            });
-                        }
-                        (
-                            Some(b[0..q_dim].to_vec()),
-                            Some(b[q_dim..q_dim + kv_dim].to_vec()),
-                            Some(b[q_dim + kv_dim..].to_vec()),
-                        )
-                    } else {
-                        (None, None, None)
-                    };
-                    (wq, wk, wv, qb, kb, vb)
-                } else {
-                    return Err(NyrakError::InvalidData {
-                        context: "LlamaModel::from_gguf_with_prefix",
-                        message: format!("missing attention Q/K/V or attn_qkv tensors for layer {i}"),
-                    });
-                };
+            let layer_kv_h = kv_heads_arr
+                .as_ref()
+                .and_then(|arr| arr.get(i).copied())
+                .unwrap_or(num_kv_heads);
+            let is_shortconv = layer_kv_h == 0
+                || gguf
+                    .tensor_info(&format!("blk.{i}.shortconv.in_proj.weight"))
+                    .is_some();
 
-            let wo = load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_output.weight"), hidden_dim, q_dim)?;
-            let o_bias = load_optional_vec(gguf, &format!("blk.{i}.attn_output.bias"))?;
-            let q_norm = load_optional_vec(gguf, &format!("blk.{i}.attn_q_norm.weight"))?;
-            let k_norm = load_optional_vec(gguf, &format!("blk.{i}.attn_k_norm.weight"))?;
+            let empty_mat = || WeightMatrix::from_f32(Vec::new(), 0, 0);
+            let (wq, wk, wv, wo, q_bias, k_bias, v_bias, o_bias, q_norm, k_norm, shortconv) =
+                if is_shortconv {
+                    let in_proj = load_matrix_from_gguf(
+                        gguf,
+                        &format!("blk.{i}.shortconv.in_proj.weight"),
+                        3 * hidden_dim,
+                        hidden_dim,
+                    )?;
+                    let conv_name = format!("blk.{i}.shortconv.conv.weight");
+                    let conv_weight = gguf.read_tensor_as_f32(&conv_name)?;
+                    let expected_conv = hidden_dim * l_cache;
+                    if conv_weight.len() != expected_conv {
+                        return Err(NyrakError::ShapeMismatch {
+                            context: "LlamaModel::from_gguf_with_prefix",
+                            expected: format!("{conv_name} len {expected_conv}"),
+                            got: format!("len {}", conv_weight.len()),
+                        });
+                    }
+                    let out_proj = load_matrix_from_gguf(
+                        gguf,
+                        &format!("blk.{i}.shortconv.out_proj.weight"),
+                        hidden_dim,
+                        hidden_dim,
+                    )?;
+                    (
+                        empty_mat(),
+                        empty_mat(),
+                        empty_mat(),
+                        empty_mat(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(ShortConvWeights {
+                            in_proj,
+                            conv_weight,
+                            out_proj,
+                            l_cache,
+                        }),
+                    )
+                } else {
+                    // Q/K/V weights: separate tensors OR fused `blk.i.attn_qkv.weight` (Phi-3/4).
+                    let qkv_name = format!("blk.{i}.attn_qkv.weight");
+                    let (wq, wk, wv, qb, kb, vb) =
+                        if gguf.tensor_info(&format!("blk.{i}.attn_q.weight")).is_some() {
+                            (
+                                load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_q.weight"), q_dim, hidden_dim)?,
+                                load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_k.weight"), kv_dim, hidden_dim)?,
+                                load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_v.weight"), kv_dim, hidden_dim)?,
+                                load_optional_vec(gguf, &format!("blk.{i}.attn_q.bias"))?,
+                                load_optional_vec(gguf, &format!("blk.{i}.attn_k.bias"))?,
+                                load_optional_vec(gguf, &format!("blk.{i}.attn_v.bias"))?,
+                            )
+                        } else if gguf.tensor_info(&qkv_name).is_some() {
+                            let total_qkv = q_dim + 2 * kv_dim;
+                            let wq = gguf.read_tensor_row_slice(&qkv_name, total_qkv, hidden_dim, 0, q_dim)?;
+                            let wk = gguf.read_tensor_row_slice(&qkv_name, total_qkv, hidden_dim, q_dim, kv_dim)?;
+                            let wv = gguf.read_tensor_row_slice(
+                                &qkv_name,
+                                total_qkv,
+                                hidden_dim,
+                                q_dim + kv_dim,
+                                kv_dim,
+                            )?;
+                            let fused_bias = load_optional_vec(gguf, &format!("blk.{i}.attn_qkv.bias"))?;
+                            let (qb, kb, vb) = if let Some(b) = fused_bias {
+                                if b.len() != total_qkv {
+                                    return Err(NyrakError::ShapeMismatch {
+                                        context: "LlamaModel::from_gguf_with_prefix",
+                                        expected: format!("attn_qkv.bias len {total_qkv}"),
+                                        got: format!("len {}", b.len()),
+                                    });
+                                }
+                                (
+                                    Some(b[0..q_dim].to_vec()),
+                                    Some(b[q_dim..q_dim + kv_dim].to_vec()),
+                                    Some(b[q_dim + kv_dim..].to_vec()),
+                                )
+                            } else {
+                                (None, None, None)
+                            };
+                            (wq, wk, wv, qb, kb, vb)
+                        } else {
+                            return Err(NyrakError::InvalidData {
+                                context: "LlamaModel::from_gguf_with_prefix",
+                                message: format!("missing attention Q/K/V or attn_qkv tensors for layer {i}"),
+                            });
+                        };
+                    let wo = load_matrix_from_gguf(gguf, &format!("blk.{i}.attn_output.weight"), hidden_dim, q_dim)?;
+                    let ob = load_optional_vec(gguf, &format!("blk.{i}.attn_output.bias"))?;
+                    let qn = load_optional_vec(gguf, &format!("blk.{i}.attn_q_norm.weight"))?;
+                    let kn = load_optional_vec(gguf, &format!("blk.{i}.attn_k_norm.weight"))?;
+                    (wq, wk, wv, wo, qb, kb, vb, ob, qn, kn, None)
+                };
             let post_attn_norm = load_optional_vec(gguf, &format!("blk.{i}.post_attention_norm.weight"))?;
             let post_ffw_norm = load_optional_vec(gguf, &format!("blk.{i}.post_ffw_norm.weight"))?;
 
@@ -1315,7 +1613,7 @@ impl<B: Backend> LlamaModel<B> {
                     hidden_dim,
                     num_experts,
                     top_k,
-                    MoeScoring::Softmax,
+                    if is_lfm { MoeScoring::Sigmoid } else { MoeScoring::Softmax },
                     true,
                 )?;
                 let empty = WeightMatrix::from_f32(Vec::new(), 0, 0);
@@ -1385,6 +1683,7 @@ impl<B: Backend> LlamaModel<B> {
                     sliding_window: layer_swa,
                     rope_theta: layer_rope_theta,
                     moe,
+                    shortconv,
                 },
             });
         }
@@ -1501,155 +1800,185 @@ impl<B: Backend> Model for LlamaModel<B> {
                 &mut self.state.xb,
             )?;
 
-            // Quantize `xb` ONCE and run wq, wk, wv across a single pool barrier when possible.
-            let use_preq = dim % 32 == 0
-                && (layer.wq.is_quantized() || layer.wk.is_quantized() || layer.wv.is_quantized());
-            if use_preq {
-                self.backend.quantize_q8(&self.state.xb, &mut self.state.xb_q8)?;
-                let q8 = Some(&self.state.xb_q8);
-                let q_ptr = self.state.q.as_mut_ptr() as usize;
-                let k_ptr = self.state.k.as_mut_ptr() as usize;
-                let v_ptr = self.state.v.as_mut_ptr() as usize;
-                let q_len = self.state.q.len();
-                let k_len = self.state.k.len();
-                let v_len = self.state.v.len();
-                let xb_ref = &self.state.xb;
-                self.backend.parallel_dispatch(3, &|idx| {
-                    // SAFETY: indices 0, 1, 2 write to strictly disjoint q, k, v buffers.
-                    unsafe {
-                        match idx {
-                            0 => {
-                                let out = std::slice::from_raw_parts_mut(q_ptr as *mut f32, q_len);
-                                let _ = layer.wq.matvec_preq_single(xb_ref, q8, out);
-                            }
-                            1 => {
-                                let out = std::slice::from_raw_parts_mut(k_ptr as *mut f32, k_len);
-                                let _ = layer.wk.matvec_preq_single(xb_ref, q8, out);
-                            }
-                            _ => {
-                                let out = std::slice::from_raw_parts_mut(v_ptr as *mut f32, v_len);
-                                let _ = layer.wv.matvec_preq_single(xb_ref, q8, out);
+            if let Some(sc) = &ex.shortconv {
+                let st = self.state.shortconv_state[layer_idx]
+                    .as_mut()
+                    .expect("shortconv state allocated for shortconv layer");
+                run_shortconv_step(
+                    &self.backend,
+                    sc,
+                    st,
+                    &self.state.xb,
+                    &mut self.state.sc_bcx,
+                    &mut self.state.sc_y,
+                    &mut self.state.xb2,
+                )?;
+            } else {
+                // Quantize `xb` ONCE and balance q+k+v rows across ALL worker threads!
+                let use_preq = dim % 32 == 0
+                    && (layer.wq.is_quantized() || layer.wk.is_quantized() || layer.wv.is_quantized());
+                if use_preq {
+                    self.backend.quantize_q8(&self.state.xb, &mut self.state.xb_q8)?;
+                    let q8 = Some(&self.state.xb_q8);
+                    let q_len = self.state.q.len();
+                    let k_len = self.state.k.len();
+                    let v_len = self.state.v.len();
+                    let total_rows = q_len + k_len + v_len;
+                    let r_chunk = 16usize;
+                    let n_tasks = (total_rows + r_chunk - 1) / r_chunk;
+                    let q_ptr = self.state.q.as_mut_ptr() as usize;
+                    let k_ptr = self.state.k.as_mut_ptr() as usize;
+                    let v_ptr = self.state.v.as_mut_ptr() as usize;
+                    let xb_ref = &self.state.xb;
+                    self.backend.parallel_dispatch(n_tasks, &|task| {
+                        let start = task * r_chunk;
+                        let end = (start + r_chunk).min(total_rows);
+                        // SAFETY: disjoint row chunks within q, k, v buffers.
+                        unsafe {
+                            let mut r = start;
+                            while r < end {
+                                if r < q_len {
+                                    let ce = end.min(q_len);
+                                    let out = std::slice::from_raw_parts_mut((q_ptr as *mut f32).add(r), ce - r);
+                                    let _ = layer.wq.matvec_preq_rows(r, xb_ref, q8, out);
+                                    r = ce;
+                                } else if r < q_len + k_len {
+                                    let lr = r - q_len;
+                                    let ce = (end - q_len).min(k_len);
+                                    let out = std::slice::from_raw_parts_mut((k_ptr as *mut f32).add(lr), ce - lr);
+                                    let _ = layer.wk.matvec_preq_rows(lr, xb_ref, q8, out);
+                                    r = q_len + ce;
+                                } else {
+                                    let lr = r - q_len - k_len;
+                                    let ce = (end - q_len - k_len).min(v_len);
+                                    let out = std::slice::from_raw_parts_mut((v_ptr as *mut f32).add(lr), ce - lr);
+                                    let _ = layer.wv.matvec_preq_rows(lr, xb_ref, q8, out);
+                                    r = q_len + k_len + ce;
+                                }
                             }
                         }
+                    });
+                } else {
+                    layer.wq.matvec(&self.backend, &self.state.xb, &mut self.state.q)?;
+                    layer.wk.matvec(&self.backend, &self.state.xb, &mut self.state.k)?;
+                    layer.wv.matvec(&self.backend, &self.state.xb, &mut self.state.v)?;
+                }
+
+                if let Some(b) = &ex.q_bias {
+                    for (q, &bv) in self.state.q.iter_mut().zip(b.iter()) {
+                        *q += bv;
                     }
-                });
-            } else {
-                layer.wq.matvec(&self.backend, &self.state.xb, &mut self.state.q)?;
-                layer.wk.matvec(&self.backend, &self.state.xb, &mut self.state.k)?;
-                layer.wv.matvec(&self.backend, &self.state.xb, &mut self.state.v)?;
-            }
-
-            if let Some(b) = &ex.q_bias {
-                for (q, &bv) in self.state.q.iter_mut().zip(b.iter()) {
-                    *q += bv;
                 }
-            }
-            if let Some(b) = &ex.k_bias {
-                for (k, &bv) in self.state.k.iter_mut().zip(b.iter()) {
-                    *k += bv;
+                if let Some(b) = &ex.k_bias {
+                    for (k, &bv) in self.state.k.iter_mut().zip(b.iter()) {
+                        *k += bv;
+                    }
                 }
-            }
-            if let Some(b) = &ex.v_bias {
-                for (v, &bv) in self.state.v.iter_mut().zip(b.iter()) {
-                    *v += bv;
+                if let Some(b) = &ex.v_bias {
+                    for (v, &bv) in self.state.v.iter_mut().zip(b.iter()) {
+                        *v += bv;
+                    }
                 }
-            }
 
-            // Optional per-head Q/K RMSNorm (Qwen3, Gemma3).
-            if let Some(qn) = &ex.q_norm {
-                let mut tmp = vec![0.0f32; head_dim];
-                for head in self.state.q.chunks_exact_mut(head_dim) {
-                    self.backend.rmsnorm(head, qn, self.config.norm_eps, &mut tmp)?;
-                    head.copy_from_slice(&tmp);
+                // Optional per-head Q/K RMSNorm (Qwen3, Gemma3, LFM2/LFM2.5) — zero heap allocs!
+                if let Some(qn) = &ex.q_norm {
+                    let tmp = &mut self.state.norm_tmp[..head_dim];
+                    for head in self.state.q.chunks_exact_mut(head_dim) {
+                        self.backend.rmsnorm(head, qn, self.config.norm_eps, tmp)?;
+                        head.copy_from_slice(tmp);
+                    }
                 }
-            }
-            if let Some(kn) = &ex.k_norm {
-                let mut tmp = vec![0.0f32; head_dim];
-                for head in self.state.k.chunks_exact_mut(head_dim) {
-                    self.backend.rmsnorm(head, kn, self.config.norm_eps, &mut tmp)?;
-                    head.copy_from_slice(&tmp);
+                if let Some(kn) = &ex.k_norm {
+                    let tmp = &mut self.state.norm_tmp[..head_dim];
+                    for head in self.state.k.chunks_exact_mut(head_dim) {
+                        self.backend.rmsnorm(head, kn, self.config.norm_eps, tmp)?;
+                        head.copy_from_slice(tmp);
+                    }
                 }
-            }
 
-            if let Some(local_theta) = ex.rope_theta {
-                apply_rope_with_dim(
-                    &mut self.state.q,
-                    pos,
-                    head_dim,
-                    rope_dim,
-                    local_theta,
-                    self.rope_mode,
-                )?;
-                apply_rope_with_dim(
-                    &mut self.state.k,
-                    pos,
-                    head_dim,
-                    rope_dim,
-                    local_theta,
-                    self.rope_mode,
-                )?;
-            } else {
-                let half = rope_dim / 2;
-                let off = pos * half;
-                let cos_row = &self.state.rope_cos[off..off + half];
-                let sin_row = &self.state.rope_sin[off..off + half];
-                apply_rope_cached(&mut self.state.q, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
-                apply_rope_cached(&mut self.state.k, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
-            }
-
-            self.state.kv_cache[layer_idx].store(pos, &self.state.k, &self.state.v)?;
-
-            if self.options.attn_scale.is_none()
-                && self.options.attn_softcap.is_none()
-                && ex.sliding_window.is_none()
-            {
-                if let Some((kc, vc)) = self.state.kv_cache[layer_idx].as_f32_slices() {
-                    self.backend.causal_attention_step(
-                        &self.state.q,
-                        kc,
-                        vc,
-                        seq_len,
-                        self.config.num_heads,
-                        self.config.num_kv_heads,
+                if let Some(local_theta) = ex.rope_theta {
+                    apply_rope_with_dim(
+                        &mut self.state.q,
+                        pos,
                         head_dim,
-                        &mut self.state.scores,
-                        &mut self.state.attn_out,
+                        rope_dim,
+                        local_theta,
+                        self.rope_mode,
+                    )?;
+                    apply_rope_with_dim(
+                        &mut self.state.k,
+                        pos,
+                        head_dim,
+                        rope_dim,
+                        local_theta,
+                        self.rope_mode,
                     )?;
                 } else {
-                    self.state.kv_cache[layer_idx].causal_attention(
+                    let half = rope_dim / 2;
+                    let off = pos * half;
+                    let cos_row = &self.state.rope_cos[off..off + half];
+                    let sin_row = &self.state.rope_sin[off..off + half];
+                    apply_rope_cached(&mut self.state.q, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
+                    apply_rope_cached(&mut self.state.k, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
+                }
+
+                let kv = self.state.kv_cache[layer_idx]
+                    .as_mut()
+                    .expect("kv_cache allocated for attention layer");
+                kv.store(pos, &self.state.k, &self.state.v)?;
+
+                if self.options.attn_scale.is_none()
+                    && self.options.attn_softcap.is_none()
+                    && ex.sliding_window.is_none()
+                {
+                    if let Some((kc, vc)) = kv.as_f32_slices() {
+                        self.backend.causal_attention_step(
+                            &self.state.q,
+                            kc,
+                            vc,
+                            seq_len,
+                            self.config.num_heads,
+                            self.config.num_kv_heads,
+                            head_dim,
+                            &mut self.state.scores,
+                            &mut self.state.attn_out,
+                        )?;
+                    } else {
+                        kv.causal_attention(
+                            &self.state.q,
+                            seq_len,
+                            self.config.num_heads,
+                            attn_scale,
+                            None,
+                            None,
+                            &mut self.state.scores,
+                            &mut self.state.attn_out,
+                        );
+                    }
+                } else {
+                    kv.causal_attention(
                         &self.state.q,
                         seq_len,
                         self.config.num_heads,
                         attn_scale,
-                        None,
-                        None,
+                        self.options.attn_softcap,
+                        ex.sliding_window,
                         &mut self.state.scores,
                         &mut self.state.attn_out,
                     );
                 }
-            } else {
-                self.state.kv_cache[layer_idx].causal_attention(
-                    &self.state.q,
-                    seq_len,
-                    self.config.num_heads,
-                    attn_scale,
-                    self.options.attn_softcap,
-                    ex.sliding_window,
-                    &mut self.state.scores,
-                    &mut self.state.attn_out,
-                );
-            }
 
-            layer.wo.matvec(&self.backend, &self.state.attn_out, &mut self.state.xb2)?;
-            if let Some(b) = &ex.o_bias {
-                for (o, &bv) in self.state.xb2.iter_mut().zip(b.iter()) {
-                    *o += bv;
+                layer.wo.matvec(&self.backend, &self.state.attn_out, &mut self.state.xb2)?;
+                if let Some(b) = &ex.o_bias {
+                    for (o, &bv) in self.state.xb2.iter_mut().zip(b.iter()) {
+                        *o += bv;
+                    }
                 }
             }
             if let Some(pan) = &ex.post_attn_norm {
-                let mut normed = vec![0.0f32; dim];
-                self.backend.rmsnorm(&self.state.xb2, pan, self.config.norm_eps, &mut normed)?;
-                self.state.xb2.copy_from_slice(&normed);
+                let normed = &mut self.state.norm_tmp[..dim];
+                self.backend.rmsnorm(&self.state.xb2, pan, self.config.norm_eps, normed)?;
+                self.state.xb2.copy_from_slice(normed);
             }
             for i in 0..dim {
                 self.state.x[i] += self.state.xb2[i];
@@ -1663,7 +1992,7 @@ impl<B: Backend> Model for LlamaModel<B> {
             )?;
 
             if let Some(moe) = &ex.moe {
-                run_moe_ffn(
+                run_moe_ffn_cached(
                     &self.backend,
                     moe,
                     self.options.ffn_activation,
@@ -1673,26 +2002,42 @@ impl<B: Backend> Model for LlamaModel<B> {
                     &mut self.state.moe_up,
                     &mut self.state.moe_tmp,
                     &mut self.state.moe_logits,
+                    &mut self.state.moe_scores,
+                    &mut self.state.moe_order,
+                    &mut self.state.xb_q8,
                 )?;
             } else {
-                // Quantize `xb` ONCE and run w_gate + w_up across a single pool barrier!
+                // Quantize `xb` ONCE and balance w_gate + w_up rows across ALL worker threads!
                 let use_preq = dim % 32 == 0
                     && (layer.w_gate.is_quantized() || layer.w_up.is_quantized());
                 if use_preq {
                     self.backend.quantize_q8(&self.state.xb, &mut self.state.xb_q8)?;
                     let q8 = Some(&self.state.xb_q8);
+                    let total_rows = 2 * ffn_dim;
+                    let r_chunk = 16usize;
+                    let n_tasks = (total_rows + r_chunk - 1) / r_chunk;
                     let hb_ptr = self.state.hb.as_mut_ptr() as usize;
                     let hb2_ptr = self.state.hb2.as_mut_ptr() as usize;
                     let xb_ref = &self.state.xb;
-                    self.backend.parallel_dispatch(2, &|idx| {
-                        // SAFETY: indices 0 and 1 write to strictly disjoint hb and hb2 buffers.
+                    self.backend.parallel_dispatch(n_tasks, &|task| {
+                        let start = task * r_chunk;
+                        let end = (start + r_chunk).min(total_rows);
+                        // SAFETY: disjoint row slices inside hb and hb2 buffers.
                         unsafe {
-                            if idx == 0 {
-                                let out = std::slice::from_raw_parts_mut(hb_ptr as *mut f32, ffn_dim);
-                                let _ = layer.w_gate.matvec_preq_single(xb_ref, q8, out);
-                            } else {
-                                let out = std::slice::from_raw_parts_mut(hb2_ptr as *mut f32, ffn_dim);
-                                let _ = layer.w_up.matvec_preq_single(xb_ref, q8, out);
+                            let mut r = start;
+                            while r < end {
+                                if r < ffn_dim {
+                                    let ce = end.min(ffn_dim);
+                                    let out = std::slice::from_raw_parts_mut((hb_ptr as *mut f32).add(r), ce - r);
+                                    let _ = layer.w_gate.matvec_preq_rows(r, xb_ref, q8, out);
+                                    r = ce;
+                                } else {
+                                    let lr = r - ffn_dim;
+                                    let ce = (end - ffn_dim).min(ffn_dim);
+                                    let out = std::slice::from_raw_parts_mut((hb2_ptr as *mut f32).add(lr), ce - lr);
+                                    let _ = layer.w_up.matvec_preq_rows(lr, xb_ref, q8, out);
+                                    r = ffn_dim + ce;
+                                }
                             }
                         }
                     });
@@ -1708,9 +2053,9 @@ impl<B: Backend> Model for LlamaModel<B> {
             }
 
             if let Some(pfn) = &ex.post_ffw_norm {
-                let mut normed = vec![0.0f32; dim];
-                self.backend.rmsnorm(&self.state.xb2, pfn, self.config.norm_eps, &mut normed)?;
-                self.state.xb2.copy_from_slice(&normed);
+                let normed = &mut self.state.norm_tmp[..dim];
+                self.backend.rmsnorm(&self.state.xb2, pfn, self.config.norm_eps, normed)?;
+                self.state.xb2.copy_from_slice(normed);
             }
             for i in 0..dim {
                 self.state.x[i] += self.state.xb2[i];
@@ -1741,12 +2086,28 @@ impl<B: Backend> Model for LlamaModel<B> {
     }
 
     fn forward_prefill(&mut self, tokens: &[usize], out_logits: &mut [f32]) -> Result<()> {
+        let _ = self.forward_prefill_with_cancel(tokens, out_logits, None)?;
+        Ok(())
+    }
+
+    fn forward_prefill_with_cancel(
+        &mut self,
+        tokens: &[usize],
+        out_logits: &mut [f32],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
         let n = tokens.len();
         if n == 0 {
-            return Ok(());
+            return Ok(false);
+        }
+        if is_cancelled() {
+            return Ok(true);
         }
         if n == 1 {
-            return self.forward_token_with_logits(tokens[0], 0, true, out_logits);
+            self.forward_token_with_logits(tokens[0], 0, true, out_logits)?;
+            return Ok(false);
         }
         if n > self.config.context_len {
             return Err(NyrakError::OutOfBounds {
@@ -1787,6 +2148,9 @@ impl<B: Backend> Model for LlamaModel<B> {
 
         let mut base = 0usize;
         while base < n {
+            if is_cancelled() {
+                return Ok(true);
+            }
             let b_len = (n - base).min(PREFILL_CHUNK);
             let x_b = &mut x_batch[..b_len * dim];
             let xb_b = &mut xb_batch[..b_len * dim];
@@ -1820,125 +2184,148 @@ impl<B: Backend> Model for LlamaModel<B> {
                         &mut xb_b[b * dim..(b + 1) * dim],
                     )?;
                 }
-                if dim % 32 == 0
-                    && (layer.wq.is_quantized() || layer.wk.is_quantized() || layer.wv.is_quantized())
-                {
+
+                if let Some(sc) = &ex.shortconv {
+                    let st = self.state.shortconv_state[layer_idx]
+                        .as_mut()
+                        .expect("shortconv state allocated");
                     for b in 0..b_len {
-                        self.backend
-                            .quantize_q8(&xb_b[b * dim..(b + 1) * dim], &mut q8_b[b])?;
+                        run_shortconv_step(
+                            &self.backend,
+                            sc,
+                            st,
+                            &xb_b[b * dim..(b + 1) * dim],
+                            &mut self.state.sc_bcx,
+                            &mut self.state.sc_y,
+                            &mut xb2_b[b * dim..(b + 1) * dim],
+                        )?;
                     }
-                }
-
-                layer.wq.matbatch_preq(&self.backend, xb_b, q8_b, b_len, q_b)?;
-                layer.wk.matbatch_preq(&self.backend, xb_b, q8_b, b_len, k_b)?;
-                layer.wv.matbatch_preq(&self.backend, xb_b, q8_b, b_len, v_b)?;
-
-                for b in 0..b_len {
-                    let pos = base + b;
-                    let q_s = &mut q_b[b * q_dim..(b + 1) * q_dim];
-                    let k_s = &mut k_b[b * kv_dim..(b + 1) * kv_dim];
-                    let v_s = &mut v_b[b * kv_dim..(b + 1) * kv_dim];
-                    let a_s = &mut attn_b[b * q_dim..(b + 1) * q_dim];
-
-                    if let Some(bias) = &ex.q_bias {
-                        for (q, &bv) in q_s.iter_mut().zip(bias.iter()) {
-                            *q += bv;
-                        }
-                    }
-                    if let Some(bias) = &ex.k_bias {
-                        for (k, &bv) in k_s.iter_mut().zip(bias.iter()) {
-                            *k += bv;
-                        }
-                    }
-                    if let Some(bias) = &ex.v_bias {
-                        for (v, &bv) in v_s.iter_mut().zip(bias.iter()) {
-                            *v += bv;
-                        }
-                    }
-                    if let Some(qn) = &ex.q_norm {
-                        let tmp = &mut norm_tmp[..head_dim];
-                        for head in q_s.chunks_exact_mut(head_dim) {
-                            self.backend.rmsnorm(head, qn, self.config.norm_eps, tmp)?;
-                            head.copy_from_slice(tmp);
-                        }
-                    }
-                    if let Some(kn) = &ex.k_norm {
-                        let tmp = &mut norm_tmp[..head_dim];
-                        for head in k_s.chunks_exact_mut(head_dim) {
-                            self.backend.rmsnorm(head, kn, self.config.norm_eps, tmp)?;
-                            head.copy_from_slice(tmp);
-                        }
-                    }
-                    if let Some(local_theta) = ex.rope_theta {
-                        apply_rope_with_dim(q_s, pos, head_dim, rope_dim, local_theta, self.rope_mode)?;
-                        apply_rope_with_dim(k_s, pos, head_dim, rope_dim, local_theta, self.rope_mode)?;
-                    } else {
-                        let half = rope_dim / 2;
-                        let off = pos * half;
-                        let cos_row = &self.state.rope_cos[off..off + half];
-                        let sin_row = &self.state.rope_sin[off..off + half];
-                        apply_rope_cached(q_s, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
-                        apply_rope_cached(k_s, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
-                    }
-
-                    self.state.kv_cache[layer_idx].store(pos, k_s, v_s)?;
-
-                    let seq_len = pos + 1;
-                    if self.options.attn_scale.is_none()
-                        && self.options.attn_softcap.is_none()
-                        && ex.sliding_window.is_none()
+                } else {
+                    if dim % 32 == 0
+                        && (layer.wq.is_quantized() || layer.wk.is_quantized() || layer.wv.is_quantized())
                     {
-                        if let Some((kc, vc)) = self.state.kv_cache[layer_idx].as_f32_slices() {
-                            self.backend.causal_attention_step(
-                                q_s,
-                                kc,
-                                vc,
-                                seq_len,
-                                self.config.num_heads,
-                                self.config.num_kv_heads,
-                                head_dim,
-                                &mut self.state.scores,
-                                a_s,
-                            )?;
+                        for b in 0..b_len {
+                            self.backend
+                                .quantize_q8(&xb_b[b * dim..(b + 1) * dim], &mut q8_b[b])?;
+                        }
+                    }
+
+                    layer.wq.matbatch_preq(&self.backend, xb_b, q8_b, b_len, q_b)?;
+                    layer.wk.matbatch_preq(&self.backend, xb_b, q8_b, b_len, k_b)?;
+                    layer.wv.matbatch_preq(&self.backend, xb_b, q8_b, b_len, v_b)?;
+
+                    let kv = self.state.kv_cache[layer_idx]
+                        .as_mut()
+                        .expect("kv_cache allocated for attention layer");
+                    for b in 0..b_len {
+                        let pos = base + b;
+                        let q_s = &mut q_b[b * q_dim..(b + 1) * q_dim];
+                        let k_s = &mut k_b[b * kv_dim..(b + 1) * kv_dim];
+                        let v_s = &mut v_b[b * kv_dim..(b + 1) * kv_dim];
+                        let a_s = &mut attn_b[b * q_dim..(b + 1) * q_dim];
+
+                        if let Some(bias) = &ex.q_bias {
+                            for (q, &bv) in q_s.iter_mut().zip(bias.iter()) {
+                                *q += bv;
+                            }
+                        }
+                        if let Some(bias) = &ex.k_bias {
+                            for (k, &bv) in k_s.iter_mut().zip(bias.iter()) {
+                                *k += bv;
+                            }
+                        }
+                        if let Some(bias) = &ex.v_bias {
+                            for (v, &bv) in v_s.iter_mut().zip(bias.iter()) {
+                                *v += bv;
+                            }
+                        }
+                        if let Some(qn) = &ex.q_norm {
+                            let tmp = &mut norm_tmp[..head_dim];
+                            for head in q_s.chunks_exact_mut(head_dim) {
+                                self.backend.rmsnorm(head, qn, self.config.norm_eps, tmp)?;
+                                head.copy_from_slice(tmp);
+                            }
+                        }
+                        if let Some(kn) = &ex.k_norm {
+                            let tmp = &mut norm_tmp[..head_dim];
+                            for head in k_s.chunks_exact_mut(head_dim) {
+                                self.backend.rmsnorm(head, kn, self.config.norm_eps, tmp)?;
+                                head.copy_from_slice(tmp);
+                            }
+                        }
+                        if let Some(local_theta) = ex.rope_theta {
+                            apply_rope_with_dim(q_s, pos, head_dim, rope_dim, local_theta, self.rope_mode)?;
+                            apply_rope_with_dim(k_s, pos, head_dim, rope_dim, local_theta, self.rope_mode)?;
                         } else {
-                            self.state.kv_cache[layer_idx].causal_attention(
+                            let half = rope_dim / 2;
+                            let off = pos * half;
+                            let cos_row = &self.state.rope_cos[off..off + half];
+                            let sin_row = &self.state.rope_sin[off..off + half];
+                            apply_rope_cached(q_s, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
+                            apply_rope_cached(k_s, head_dim, rope_dim, cos_row, sin_row, self.rope_mode);
+                        }
+
+                        kv.store(pos, k_s, v_s)?;
+
+                        let seq_len = pos + 1;
+                        if self.options.attn_scale.is_none()
+                            && self.options.attn_softcap.is_none()
+                            && ex.sliding_window.is_none()
+                        {
+                            if let Some((kc, vc)) = kv.as_f32_slices() {
+                                self.backend.causal_attention_step(
+                                    q_s,
+                                    kc,
+                                    vc,
+                                    seq_len,
+                                    self.config.num_heads,
+                                    self.config.num_kv_heads,
+                                    head_dim,
+                                    &mut self.state.scores,
+                                    a_s,
+                                )?;
+                            } else {
+                                kv.causal_attention(
+                                    q_s,
+                                    seq_len,
+                                    self.config.num_heads,
+                                    attn_scale,
+                                    None,
+                                    None,
+                                    &mut self.state.scores,
+                                    a_s,
+                                );
+                            }
+                        } else {
+                            kv.causal_attention(
                                 q_s,
                                 seq_len,
                                 self.config.num_heads,
                                 attn_scale,
-                                None,
-                                None,
+                                self.options.attn_softcap,
+                                ex.sliding_window,
                                 &mut self.state.scores,
                                 a_s,
                             );
                         }
-                    } else {
-                        self.state.kv_cache[layer_idx].causal_attention(
-                            q_s,
-                            seq_len,
-                            self.config.num_heads,
-                            attn_scale,
-                            self.options.attn_softcap,
-                            ex.sliding_window,
-                            &mut self.state.scores,
-                            a_s,
-                        );
                     }
-                }
 
-                if q_dim % 32 == 0 && layer.wo.is_quantized() {
-                    for b in 0..b_len {
-                        self.backend
-                            .quantize_q8(&attn_b[b * q_dim..(b + 1) * q_dim], &mut q8_b[b])?;
+                    if q_dim % 32 == 0 && layer.wo.is_quantized() {
+                        for b in 0..b_len {
+                            self.backend
+                                .quantize_q8(&attn_b[b * q_dim..(b + 1) * q_dim], &mut q8_b[b])?;
+                        }
                     }
+                    layer.wo.matbatch_preq(&self.backend, attn_b, q8_b, b_len, xb2_b)?;
                 }
-                layer.wo.matbatch_preq(&self.backend, attn_b, q8_b, b_len, xb2_b)?;
 
                 for b in 0..b_len {
                     let o_s = &mut xb2_b[b * dim..(b + 1) * dim];
-                    if let Some(bias) = &ex.o_bias {
-                        for (o, &bv) in o_s.iter_mut().zip(bias.iter()) {
-                            *o += bv;
+                    if ex.shortconv.is_none() {
+                        if let Some(bias) = &ex.o_bias {
+                            for (o, &bv) in o_s.iter_mut().zip(bias.iter()) {
+                                *o += bv;
+                            }
                         }
                     }
                     if let Some(pan) = &ex.post_attn_norm {
@@ -1960,7 +2347,7 @@ impl<B: Backend> Model for LlamaModel<B> {
 
                 if let Some(moe) = &ex.moe {
                     for b in 0..b_len {
-                        run_moe_ffn(
+                        run_moe_ffn_cached(
                             &self.backend,
                             moe,
                             self.options.ffn_activation,
@@ -1970,6 +2357,9 @@ impl<B: Backend> Model for LlamaModel<B> {
                             &mut self.state.moe_up,
                             &mut self.state.moe_tmp,
                             &mut self.state.moe_logits,
+                            &mut self.state.moe_scores,
+                            &mut self.state.moe_order,
+                            &mut q8_b[b],
                         )?;
                     }
                 } else {
@@ -2035,6 +2425,6 @@ impl<B: Backend> Model for LlamaModel<B> {
             }
             base += b_len;
         }
-        Ok(())
+        Ok(false)
     }
 }

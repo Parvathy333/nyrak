@@ -239,6 +239,15 @@ impl<B: Backend> DeepSeek2Model<B> {
 
     /// Loads a `deepseek2` GGUF file (DeepSeek-V2, V3, R1).
     pub fn from_gguf(gguf: &GgufFile, backend: B) -> Result<Self> {
+        Self::from_gguf_with_ctx(gguf, None, backend)
+    }
+
+    /// Loads a `deepseek2` GGUF file with an optional `max_context_len` cap (`-c` / `--ctx`).
+    pub fn from_gguf_with_ctx(
+        gguf: &GgufFile,
+        max_context_len: Option<usize>,
+        backend: B,
+    ) -> Result<Self> {
         let prefix = gguf.architecture().unwrap_or("deepseek2");
         let get_opt_u = |suffix: &str| -> Option<usize> {
             gguf.metadata
@@ -279,7 +288,11 @@ impl<B: Backend> DeepSeek2Model<B> {
         let hidden_dim = get_u("embedding_length")?;
         let ffn_dim = get_opt_u("feed_forward_length").unwrap_or(0);
         let num_heads = get_u("attention.head_count")?;
-        let context_len = get_opt_u("context_length").unwrap_or(4096);
+        let trained_ctx = get_opt_u("context_length").unwrap_or(4096);
+        let context_len = match max_context_len {
+            Some(cap) if cap > 0 => cap.min(trained_ctx),
+            _ => trained_ctx,
+        };
         let norm_eps = get_opt_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
         let rope_theta = get_opt_f("rope.freq_base").unwrap_or(10_000.0);
 

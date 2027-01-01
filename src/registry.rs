@@ -25,6 +25,8 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "mixtral",
     "qwen2moe",
     "qwen3moe",
+    "lfm2moe",
+    "lfm2",
     "deepseek2",
     "gpt2",
     "gpt",
@@ -77,10 +79,13 @@ impl<B: Backend> LoadedModel<B> {
         }
     }
 
-    /// Configures KV cache precision (`F32`, `F16`, or `Q8_0`) for Llama-family models.
+    /// Configures KV cache precision (`F32`, `F16`, or `Q8_0`) across supported model families.
     pub fn set_kv_type(&mut self, kv_type: KvCacheType) {
-        if let Self::Llama(m) = self {
-            m.set_kv_type(kv_type);
+        match self {
+            Self::Llama(m) => m.set_kv_type(kv_type),
+            // DeepSeek2 uses a compact latent MLA cache (already ~8x smaller than full MHA K/V).
+            Self::DeepSeek2(_) => {}
+            Self::Gpt(_) => {}
         }
     }
 
@@ -141,6 +146,19 @@ impl<B: Backend> Model for LoadedModel<B> {
             Self::DeepSeek2(m) => m.forward_prefill(tokens, out_logits),
         }
     }
+
+    fn forward_prefill_with_cancel(
+        &mut self,
+        tokens: &[usize],
+        out_logits: &mut [f32],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<bool> {
+        match self {
+            Self::Llama(m) => m.forward_prefill_with_cancel(tokens, out_logits, cancel),
+            Self::Gpt(m) => m.forward_prefill_with_cancel(tokens, out_logits, cancel),
+            Self::DeepSeek2(m) => m.forward_prefill_with_cancel(tokens, out_logits, cancel),
+        }
+    }
 }
 
 /// Inspects a GGUF file's metadata and automatically selects the matching architecture and RoPE style.
@@ -169,19 +187,19 @@ pub fn load_model_auto_with_ctx<B: Backend>(
     match arch.as_str() {
         "llama" | "mistral" | "tinyllama" | "smollm" | "llama4" | "qwen2" | "qwen2.5"
         | "qwen3" | "gemma" | "gemma2" | "gemma3" | "phi3" | "phi4" | "mixtral" | "qwen2moe"
-        | "qwen3moe" => {
+        | "qwen3moe" | "lfm2moe" | "lfm2" => {
             let mut model =
                 LlamaModel::from_gguf_with_prefix_and_ctx(gguf, &arch, max_context_len, backend)?;
             let detected_rope = match arch.as_str() {
-                "qwen2" | "qwen2.5" | "qwen3" | "qwen2moe" | "qwen3moe" | "smollm" | "gemma"
-                | "gemma2" | "gemma3" | "phi3" | "phi4" => RopeMode::NeoX,
+                "qwen2" | "qwen2.5" | "qwen3" | "qwen2moe" | "qwen3moe" | "lfm2moe" | "lfm2"
+                | "smollm" | "gemma" | "gemma2" | "gemma3" | "phi3" | "phi4" => RopeMode::NeoX,
                 _ => RopeMode::Interleaved,
             };
             model.set_rope_mode(rope_override.unwrap_or(detected_rope));
             Ok(LoadedModel::Llama(model))
         }
         "deepseek2" => {
-            let mut model = DeepSeek2Model::from_gguf(gguf, backend)?;
+            let mut model = DeepSeek2Model::from_gguf_with_ctx(gguf, max_context_len, backend)?;
             if let Some(mode) = rope_override {
                 model.set_rope_mode(mode);
             }

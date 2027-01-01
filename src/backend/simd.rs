@@ -1,4 +1,4 @@
-//! Runtime-detected SIMD dot-product kernels with automatic portable scalar fallback.
+﻿//! Runtime-detected SIMD dot-product kernels with automatic portable scalar fallback.
 //!
 //! Design goals:
 //! - Feature detection is cached once (never queried inside inner block loops).
@@ -30,9 +30,51 @@ pub fn has_avx2_fma() -> bool {
     }
 }
 
+/// Cached CPU feature flag: `0 = unknown`, `1 = no`, `2 = yes`.
+static F16C_FLAG: AtomicU8 = AtomicU8::new(0);
+static AVXVNNI_FLAG: AtomicU8 = AtomicU8::new(0);
+
+/// Returns `true` when the host CPU supports F16C (`_mm256_cvtph_ps`) + AVX2 + FMA.
+#[inline]
+pub fn has_f16c() -> bool {
+    match F16C_FLAG.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            let ok = has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c");
+            #[cfg(not(target_arch = "x86_64"))]
+            let ok = false;
+            F16C_FLAG.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+/// Returns `true` when the host CPU supports AVX-VNNI (`vpdpbusd` int8 dot products).
+#[inline]
+pub fn has_avxvnni() -> bool {
+    match AVXVNNI_FLAG.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            let ok = has_avx2_fma() && std::arch::is_x86_feature_detected!("avxvnni");
+            #[cfg(not(target_arch = "x86_64"))]
+            let ok = false;
+            AVXVNNI_FLAG.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
 /// Returns the active SIMD kernel name detected on this CPU at runtime.
 pub fn active_simd_name() -> &'static str {
-    if has_avx2_fma() {
+    if has_avxvnni() && has_f16c() {
+        "avx2+fma+f16c (int8 maddubs + fp16c; avxvnni detected)"
+    } else if has_f16c() {
+        "avx2+fma+f16c (int8 maddubs + fp16c)"
+    } else if has_avx2_fma() {
         "avx2+fma (int8 maddubs + 8-wide fp32)"
     } else {
         "scalar (4-way unrolled)"
@@ -143,7 +185,7 @@ unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Computes a single `Q8_0 × Q8_0` row dot product using AVX2 integer `maddubs_epi16`
+/// Computes a single `Q8_0 Ã— Q8_0` row dot product using AVX2 integer `maddubs_epi16`
 /// (32 elements per instruction group, one horizontal reduction per row).
 #[inline]
 pub fn dot_row_q8_0_q8_0(
@@ -190,7 +232,7 @@ unsafe fn dot_row_q8_0_q8_0_avx2_fma(
         let vw = _mm256_loadu_si256(wb.q.as_ptr() as *const __m256i);
         let vx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
 
-        // Signed×signed via maddubs: |w| (unsigned) * sign(x, w) (signed).
+        // SignedÃ—signed via maddubs: |w| (unsigned) * sign(x, w) (signed).
         let ax = _mm256_sign_epi8(vw, vw);
         let sy = _mm256_sign_epi8(vx, vw);
         let p16 = _mm256_maddubs_epi16(ax, sy);
@@ -202,7 +244,7 @@ unsafe fn dot_row_q8_0_q8_0_avx2_fma(
     hsum256_ps(acc)
 }
 
-/// Computes a single `Q4_0 × Q8_0` row dot product using AVX2 integer `maddubs_epi16`
+/// Computes a single `Q4_0 Ã— Q8_0` row dot product using AVX2 integer `maddubs_epi16`
 /// (32 4-bit weights unpacked per block, one horizontal reduction per row).
 #[inline]
 pub fn dot_row_q4_0_q8_0(
@@ -269,7 +311,7 @@ unsafe fn dot_row_q4_0_q8_0_avx2_fma(
     hsum256_ps(acc)
 }
 
-/// Computes `y0 = W0·x` and `y1 = W1·x` simultaneously for `Q8_0 × Q8_0` (2-row tiling keeps `x` in registers).
+/// Computes `y0 = W0Â·x` and `y1 = W1Â·x` simultaneously for `Q8_0 Ã— Q8_0` (2-row tiling keeps `x` in registers).
 #[inline]
 pub fn dot_2rows_q8_0_q8_0(
     w0: &[crate::quant::Q8_0Block],
@@ -333,8 +375,7 @@ unsafe fn dot_2rows_q8_0_q8_0_avx2_fma(
 
     (hsum256_ps(acc0), hsum256_ps(acc1))
 }
-
-/// Computes `y0 = W0·x` and `y1 = W1·x` simultaneously for `Q4_0 × Q8_0` (2-row tiling).
+/// Computes `y0 = W0Â·x` and `y1 = W1Â·x` simultaneously for `Q4_0 Ã— Q8_0` (2-row tiling).
 #[inline]
 pub fn dot_2rows_q4_0_q8_0(
     w0: &[crate::quant::Q4_0Block],
@@ -408,7 +449,6 @@ unsafe fn dot_2rows_q4_0_q8_0_avx2_fma(
 
     (hsum256_ps(acc0), hsum256_ps(acc1))
 }
-
 /// Fast `Q8_0` single-block dot product with FP32 activations (kept for API compatibility).
 #[inline]
 pub fn dot_q8_0_f32_fast(q: &[i8; 32], x: &[f32; 32], scale: f32) -> f32 {
@@ -510,7 +550,7 @@ unsafe fn dot_q4_0_f32_avx2_fma(qs: &[u8; 16], x: &[f32; 32], scale: f32) -> f32
     hsum256_ps(_mm256_add_ps(acc0, acc1)) * scale
 }
 
-/// Fast `Q4_K × Q8_0` row dot product using GGML's 256-value super-blocks (zero FP32 weight expansion).
+/// Fast `Q4_K Ã— Q8_0` row dot product using GGML's 256-value super-blocks (zero FP32 weight expansion).
 #[inline]
 pub fn dot_row_q4_k_q8_0(
     w_blocks: &[crate::quant::Q4KBlock],
@@ -627,9 +667,9 @@ unsafe fn dot_row_q4_k_q8_0_avx2_fma(
     hsum256_ps(acc)
 }
 
-/// Fast `Q6_K × Q8_0` row dot product using GGML's 256-value super-blocks (zero FP32 expansion).
+/// Fast `Q6_K Ã— Q8_0` row dot product using GGML's 256-value super-blocks (zero FP32 expansion).
 ///
-/// Crucial for modern GGUF models where `output.weight` is `Q6_K` (5× smaller than FP32).
+/// Crucial for modern GGUF models where `output.weight` is `Q6_K` (5Ã— smaller than FP32).
 #[inline]
 pub fn dot_row_q6_k_q8_0(
     w_blocks: &[crate::quant::Q6KBlock],
@@ -764,7 +804,7 @@ unsafe fn dot_row_q6_k_q8_0_avx2_fma(
 
 /// Fast AVX2 quantization of FP32 activations into `Q8_0Block`s + per-block `i32` sums.
 ///
-/// Precomputing `sum_x` once per activation block allows unsigned `Q4_0 × Q8_0` and `Q4_K × Q8_0`
+/// Precomputing `sum_x` once per activation block allows unsigned `Q4_0 Ã— Q8_0` and `Q4_K Ã— Q8_0`
 /// kernels to skip `sub_epi8`, `sign_epi8`, and redundant `maddubs(1, x)` operations entirely.
 #[inline]
 pub fn quantize_q8_0_with_sums_fast(
@@ -860,7 +900,7 @@ unsafe fn quantize_q8_0_with_sums_avx2(
     }
 }
 
-/// Unsigned `Q4_0 × Q8_0` single-row dot using precomputed `x_sums` (eliminates `sign_epi8`).
+/// Unsigned `Q4_0 Ã— Q8_0` single-row dot using precomputed `x_sums` (eliminates `sign_epi8`).
 #[inline]
 pub fn dot_row_q4_0_q8_0_unsigned(
     w_blocks: &[crate::quant::Q4_0Block],
@@ -909,7 +949,7 @@ unsafe fn dot_row_q4_0_q8_0_unsigned_avx2(
     hsum256_ps(acc) - 8.0 * corr
 }
 
-/// Unsigned 2-row tiled `Q4_0 × Q8_0` dot using precomputed `x_sums`.
+/// Unsigned 2-row tiled `Q4_0 Ã— Q8_0` dot using precomputed `x_sums`.
 #[inline]
 pub fn dot_2rows_q4_0_q8_0_unsigned(
     w0: &[crate::quant::Q4_0Block],
@@ -971,7 +1011,7 @@ unsafe fn dot_2rows_q4_0_q8_0_unsigned_avx2(
     (hsum256_ps(acc0) - 8.0 * c0, hsum256_ps(acc1) - 8.0 * c1)
 }
 
-/// Unsigned 4-row tiled `Q4_0 × Q8_0` dot (4× fewer activation loads, zero `sign_epi8`).
+/// Unsigned 4-row tiled `Q4_0 Ã— Q8_0` dot (4Ã— fewer activation loads, zero `sign_epi8`).
 #[inline]
 pub fn dot_4rows_q4_0_q8_0_unsigned(
     w0: &[crate::quant::Q4_0Block],
@@ -1065,7 +1105,7 @@ unsafe fn dot_4rows_q4_0_q8_0_unsigned_avx2(
     )
 }
 
-/// 4-row tiled `Q8_0 × Q8_0` dot (4× fewer activation loads, better ILP).
+/// 4-row tiled `Q8_0 Ã— Q8_0` dot (4Ã— fewer activation loads, better ILP).
 #[inline]
 pub fn dot_4rows_q8_0_q8_0(
     w0: &[crate::quant::Q8_0Block],
@@ -1133,7 +1173,7 @@ unsafe fn dot_4rows_q8_0_q8_0_avx2(
     (hsum256_ps(acc0), hsum256_ps(acc1), hsum256_ps(acc2), hsum256_ps(acc3))
 }
 
-/// 2-row tiled `Q4_K × Q8_0` dot using precomputed `x_sums` (eliminates `maddubs(1, x)` per block).
+/// 2-row tiled `Q4_K Ã— Q8_0` dot using precomputed `x_sums` (eliminates `maddubs(1, x)` per block).
 #[inline]
 pub fn dot_2rows_q4_k_q8_0(
     w0: &[crate::quant::Q4KBlock],
@@ -1212,7 +1252,7 @@ unsafe fn dot_2rows_q4_k_q8_0_avx2(
     (hsum256_ps(acc0) - c0, hsum256_ps(acc1) - c1)
 }
 
-/// 2-row tiled `Q6_K × Q8_0` dot (keeps `x` in registers, fast lane broadcast).
+/// 2-row tiled `Q6_K Ã— Q8_0` dot (keeps `x` in registers, fast lane broadcast).
 #[inline]
 pub fn dot_2rows_q6_k_q8_0(
     w0: &[crate::quant::Q6KBlock],
@@ -1294,4 +1334,157 @@ unsafe fn dot_2rows_q6_k_q8_0_avx2(
     }
 
     (hsum256_ps(acc0), hsum256_ps(acc1))
+}
+
+/// Fast `dot(q_f32, k_f16)` using runtime `F16C` (`_mm256_cvtph_ps`) with 4-way scalar fallback.
+#[inline]
+pub fn dot_f32_f16_fast(q: &[f32], k_f16: &[u16]) -> f32 {
+    debug_assert_eq!(q.len(), k_f16.len());
+    if has_f16c() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_f16c()` verified AVX2 + FMA + F16C support.
+        return unsafe { dot_f32_f16_avx2_f16c(q, k_f16) };
+    }
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let n = q.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        a0 += q[i] * crate::kv_cache::f16_to_f32(k_f16[i]);
+        a1 += q[i + 1] * crate::kv_cache::f16_to_f32(k_f16[i + 1]);
+        a2 += q[i + 2] * crate::kv_cache::f16_to_f32(k_f16[i + 2]);
+        a3 += q[i + 3] * crate::kv_cache::f16_to_f32(k_f16[i + 3]);
+        i += 4;
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    while i < n {
+        acc += q[i] * crate::kv_cache::f16_to_f32(k_f16[i]);
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn dot_f32_f16_avx2_f16c(q: &[f32], k_f16: &[u16]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = q.len();
+    let mut i = 0usize;
+    let mut acc = _mm256_setzero_ps();
+    while i + 8 <= n {
+        let kh = _mm_loadu_si128(k_f16.as_ptr().add(i) as *const __m128i);
+        let kf = _mm256_cvtph_ps(kh);
+        let qf = _mm256_loadu_ps(q.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(qf, kf, acc);
+        i += 8;
+    }
+    let mut sum = hsum256_ps(acc);
+    while i < n {
+        sum += q[i] * crate::kv_cache::f16_to_f32(k_f16[i]);
+        i += 1;
+    }
+    sum
+}
+
+/// Fast `out += w * v_f16` using runtime `F16C` (`_mm256_cvtph_ps`) with 4-way scalar fallback.
+#[inline]
+pub fn axpy_f16_fast(w: f32, v_f16: &[u16], out: &mut [f32]) {
+    debug_assert_eq!(v_f16.len(), out.len());
+    if has_f16c() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_f16c()` verified AVX2 + FMA + F16C support.
+        unsafe {
+            axpy_f16_avx2_f16c(w, v_f16, out);
+            return;
+        }
+    }
+    let n = out.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        out[i] += w * crate::kv_cache::f16_to_f32(v_f16[i]);
+        out[i + 1] += w * crate::kv_cache::f16_to_f32(v_f16[i + 1]);
+        out[i + 2] += w * crate::kv_cache::f16_to_f32(v_f16[i + 2]);
+        out[i + 3] += w * crate::kv_cache::f16_to_f32(v_f16[i + 3]);
+        i += 4;
+    }
+    while i < n {
+        out[i] += w * crate::kv_cache::f16_to_f32(v_f16[i]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+unsafe fn axpy_f16_avx2_f16c(w: f32, v_f16: &[u16], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let wv = _mm256_set1_ps(w);
+    let n = out.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let vh = _mm_loadu_si128(v_f16.as_ptr().add(i) as *const __m128i);
+        let vf = _mm256_cvtph_ps(vh);
+        let of = _mm256_loadu_ps(out.as_ptr().add(i));
+        let res = _mm256_fmadd_ps(wv, vf, of);
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), res);
+        i += 8;
+    }
+    while i < n {
+        out[i] += w * crate::kv_cache::f16_to_f32(v_f16[i]);
+        i += 1;
+    }
+}
+
+/// Fast `dot(q_f32, k_i8)` for `Q8_0` KV cache attention using AVX2 sign-extend + FMA.
+#[inline]
+pub fn dot_f32_i8_fast(q: &[f32], k_i8: &[i8]) -> f32 {
+    debug_assert_eq!(q.len(), k_i8.len());
+    if has_avx2_fma() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
+        return unsafe { dot_f32_i8_avx2(q, k_i8) };
+    }
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let n = q.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        a0 += q[i] * (k_i8[i] as f32);
+        a1 += q[i + 1] * (k_i8[i + 1] as f32);
+        a2 += q[i + 2] * (k_i8[i + 2] as f32);
+        a3 += q[i + 3] * (k_i8[i + 3] as f32);
+        i += 4;
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    while i < n {
+        acc += q[i] * (k_i8[i] as f32);
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_i8_avx2(q: &[f32], k_i8: &[i8]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = q.len();
+    let mut i = 0usize;
+    let mut acc = _mm256_setzero_ps();
+    while i + 8 <= n {
+        let kb = _mm_loadl_epi64(k_i8.as_ptr().add(i) as *const __m128i);
+        let ki = _mm256_cvtepi8_epi32(kb);
+        let kf = _mm256_cvtepi32_ps(ki);
+        let qf = _mm256_loadu_ps(q.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(qf, kf, acc);
+        i += 8;
+    }
+    let mut sum = hsum256_ps(acc);
+    while i < n {
+        sum += q[i] * (k_i8[i] as f32);
+        i += 1;
+    }
+    sum
 }

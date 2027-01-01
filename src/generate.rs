@@ -122,27 +122,12 @@ where
     }
 
     let is_cancelled = || cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false);
-    let mut stopped_by_cancel = false;
 
-    // Prefill prompt tokens — use chunked/batched weight-reusing prefill when not cancelling mid-prompt.
+    // Always use chunked weight-reusing prefill; check `cancel` between chunks (~every 16 tokens).
     let prefill_start = Instant::now();
     let prefill_count = prompt_tokens.len();
-    if is_cancelled() {
-        stopped_by_cancel = true;
-    } else if cancel.is_none() || prefill_count <= 32 {
-        model.forward_prefill(prompt_tokens, &mut logits)?;
-    } else {
-        // Respect cancellation promptly between chunks on very long prompts.
-        let n = prefill_count;
-        for (pos, &tok) in prompt_tokens.iter().enumerate() {
-            if is_cancelled() {
-                stopped_by_cancel = true;
-                break;
-            }
-            let need_logits = pos + 1 == n;
-            model.forward_token_with_logits(tok, pos, need_logits, &mut logits)?;
-        }
-    }
+    let mut stopped_by_cancel =
+        model.forward_prefill_with_cancel(prompt_tokens, &mut logits, cancel)?;
     let prefill_secs = prefill_start.elapsed().as_secs_f64();
 
     let decode_start = Instant::now();

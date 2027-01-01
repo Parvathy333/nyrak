@@ -22,6 +22,7 @@ pub mod server;
 pub mod speculate;
 pub mod tensor;
 pub mod tokenizer;
+pub mod tui;
 
 pub use adapt::{AdaptationPlan, HostProfile};
 
@@ -39,7 +40,8 @@ pub use gpt::{GptLayerWeights, GptModel, GptWeights};
 pub use kv_cache::{f16_to_f32, f32_to_f16, KvCacheType, LayerKvCache};
 pub use llama::{
     FfnActivation, LlamaLayerExtras, LlamaLayerWeights, LlamaModel, LlamaModelOptions,
-    LlamaWeights, MoeFfnWeights, MoeScoring, RopeMode, SharedExpertWeights, WeightMatrix,
+    LlamaWeights, MoeFfnWeights, MoeScoring, RopeMode, SharedExpertWeights, ShortConvWeights,
+    WeightMatrix,
 };
 pub use mmap::MmapBytes;
 pub use model::{Architecture, Model, ModelConfig};
@@ -56,4 +58,5 @@ pub use registry::{
 pub use sampler::{Sampler, SamplerConfig};
 pub use speculate::{generate_speculative, SpeculateStats};
 pub use tensor::{Tensor, TensorView, TensorViewMut};
-pub use tokenizer::{Tokenizer, TokenizerProfile};
+pub use tokenizer::{Tokenizer, TokenizerProfile, Utf8StreamDecoder};
+pub use tui::{filter_think_blocks, parse_sgr_mouse, run_tui, TuiApp};
