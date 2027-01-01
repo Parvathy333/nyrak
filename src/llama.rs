@@ -1504,6 +1504,12 @@ impl<B: Backend> LlamaModel<B> {
             let empty_mat = || WeightMatrix::from_f32(Vec::new(), 0, 0);
             let (wq, wk, wv, wo, q_bias, k_bias, v_bias, o_bias, q_norm, k_norm, shortconv) =
                 if is_shortconv {
+                    if l_cache == 0 {
+                        return Err(NyrakError::InvalidData {
+                            context: "LlamaModel::from_gguf_with_prefix",
+                            message: "invalid shortconv.l_cache (0): must be >= 1".to_string(),
+                        });
+                    }
                     let in_proj = load_matrix_from_gguf(
                         gguf,
                         &format!("blk.{i}.shortconv.in_proj.weight"),
