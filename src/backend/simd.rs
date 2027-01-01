@@ -71,7 +71,7 @@ pub fn has_avxvnni() -> bool {
 /// Returns the active SIMD kernel name detected on this CPU at runtime.
 pub fn active_simd_name() -> &'static str {
     if has_avxvnni() && has_f16c() {
-        "avx2+fma+f16c (int8 maddubs + fp16c; avxvnni detected)"
+        "avx2+fma+f16c+avxvnni (vpdpbusd + fp16c)"
     } else if has_f16c() {
         "avx2+fma+f16c (int8 maddubs + fp16c)"
     } else if has_avx2_fma() {
@@ -909,12 +909,49 @@ pub fn dot_row_q4_0_q8_0_unsigned(
 ) -> f32 {
     assert_eq!(w_blocks.len(), x_blocks.len());
     assert_eq!(w_blocks.len(), x_sums.len());
+    if has_avxvnni() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avxvnni()` verified AVX2 + FMA + AVX-VNNI support.
+        return unsafe { dot_row_q4_0_q8_0_unsigned_avxvnni(w_blocks, x_blocks, x_sums) };
+    }
     if has_avx2_fma() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
         return unsafe { dot_row_q4_0_q8_0_unsigned_avx2(w_blocks, x_blocks, x_sums) };
     }
     dot_row_q4_0_q8_0_scalar(w_blocks, x_blocks)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "avxvnni")]
+unsafe fn dot_row_q4_0_q8_0_unsigned_avxvnni(
+    w_blocks: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mask = _mm_set1_epi8(0x0F);
+    let zero = _mm256_setzero_si256();
+    let mut acc = _mm256_setzero_ps();
+    let mut corr = 0.0f32;
+
+    for i in 0..x_blocks.len() {
+        let wb = &w_blocks[i];
+        let xb = &x_blocks[i];
+        let raw = _mm_loadu_si128(wb.qs.as_ptr() as *const __m128i);
+        let qw_u8 = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(raw, 4), mask),
+            _mm_and_si128(raw, mask),
+        );
+        let qx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+        let p32 = _mm256_dpbusd_avx_epi32(zero, qw_u8, qx);
+        let ds = wb.scale * xb.scale;
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(ds), acc);
+        corr += ds * (x_sums[i] as f32);
+    }
+
+    hsum256_ps(acc) - 8.0 * corr
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -960,6 +997,11 @@ pub fn dot_2rows_q4_0_q8_0_unsigned(
     assert_eq!(w0.len(), x_blocks.len());
     assert_eq!(w1.len(), x_blocks.len());
     assert_eq!(w0.len(), x_sums.len());
+    if has_avxvnni() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avxvnni()` verified AVX2 + FMA + AVX-VNNI support.
+        return unsafe { dot_2rows_q4_0_q8_0_unsigned_avxvnni(w0, w1, x_blocks, x_sums) };
+    }
     if has_avx2_fma() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
@@ -969,6 +1011,46 @@ pub fn dot_2rows_q4_0_q8_0_unsigned(
         dot_row_q4_0_q8_0_scalar(w0, x_blocks),
         dot_row_q4_0_q8_0_scalar(w1, x_blocks),
     )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "avxvnni")]
+unsafe fn dot_2rows_q4_0_q8_0_unsigned_avxvnni(
+    w0: &[crate::quant::Q4_0Block],
+    w1: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mask = _mm_set1_epi8(0x0F);
+    let zero = _mm256_setzero_si256();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut c0 = 0.0f32;
+    let mut c1 = 0.0f32;
+
+    for i in 0..x_blocks.len() {
+        let xb = &x_blocks[i];
+        let sx = x_sums[i] as f32;
+        let qx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+
+        let b0 = &w0[i];
+        let r0 = _mm_loadu_si128(b0.qs.as_ptr() as *const __m128i);
+        let qw0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r0, 4), mask), _mm_and_si128(r0, mask));
+        let ds0 = b0.scale * xb.scale;
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(zero, qw0, qx)), _mm256_set1_ps(ds0), acc0);
+        c0 += ds0 * sx;
+
+        let b1 = &w1[i];
+        let r1 = _mm_loadu_si128(b1.qs.as_ptr() as *const __m128i);
+        let qw1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r1, 4), mask), _mm_and_si128(r1, mask));
+        let ds1 = b1.scale * xb.scale;
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(zero, qw1, qx)), _mm256_set1_ps(ds1), acc1);
+        c1 += ds1 * sx;
+    }
+
+    (hsum256_ps(acc0) - 8.0 * c0, hsum256_ps(acc1) - 8.0 * c1)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1026,6 +1108,11 @@ pub fn dot_4rows_q4_0_q8_0_unsigned(
     assert_eq!(w2.len(), x_blocks.len());
     assert_eq!(w3.len(), x_blocks.len());
     assert_eq!(w0.len(), x_sums.len());
+    if has_avxvnni() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `has_avxvnni()` verified AVX2 + FMA + AVX-VNNI support.
+        return unsafe { dot_4rows_q4_0_q8_0_unsigned_avxvnni(w0, w1, w2, w3, x_blocks, x_sums) };
+    }
     if has_avx2_fma() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `has_avx2_fma()` verified AVX2 + FMA support.
@@ -1036,6 +1123,72 @@ pub fn dot_4rows_q4_0_q8_0_unsigned(
         dot_row_q4_0_q8_0_scalar(w1, x_blocks),
         dot_row_q4_0_q8_0_scalar(w2, x_blocks),
         dot_row_q4_0_q8_0_scalar(w3, x_blocks),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma", enable = "avxvnni")]
+unsafe fn dot_4rows_q4_0_q8_0_unsigned_avxvnni(
+    w0: &[crate::quant::Q4_0Block],
+    w1: &[crate::quant::Q4_0Block],
+    w2: &[crate::quant::Q4_0Block],
+    w3: &[crate::quant::Q4_0Block],
+    x_blocks: &[crate::quant::Q8_0Block],
+    x_sums: &[i32],
+) -> (f32, f32, f32, f32) {
+    use std::arch::x86_64::*;
+
+    let mask = _mm_set1_epi8(0x0F);
+    let zero = _mm256_setzero_si256();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut c0 = 0.0f32;
+    let mut c1 = 0.0f32;
+    let mut c2 = 0.0f32;
+    let mut c3 = 0.0f32;
+
+    for i in 0..x_blocks.len() {
+        let xb = &x_blocks[i];
+        let xs = xb.scale;
+        let sx = x_sums[i] as f32;
+        let qx = _mm256_loadu_si256(xb.q.as_ptr() as *const __m256i);
+
+        let b0 = &w0[i];
+        let r0 = _mm_loadu_si128(b0.qs.as_ptr() as *const __m128i);
+        let qw0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r0, 4), mask), _mm_and_si128(r0, mask));
+        let ds0 = b0.scale * xs;
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(zero, qw0, qx)), _mm256_set1_ps(ds0), acc0);
+        c0 += ds0 * sx;
+
+        let b1 = &w1[i];
+        let r1 = _mm_loadu_si128(b1.qs.as_ptr() as *const __m128i);
+        let qw1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r1, 4), mask), _mm_and_si128(r1, mask));
+        let ds1 = b1.scale * xs;
+        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(zero, qw1, qx)), _mm256_set1_ps(ds1), acc1);
+        c1 += ds1 * sx;
+
+        let b2 = &w2[i];
+        let r2 = _mm_loadu_si128(b2.qs.as_ptr() as *const __m128i);
+        let qw2 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r2, 4), mask), _mm_and_si128(r2, mask));
+        let ds2 = b2.scale * xs;
+        acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(zero, qw2, qx)), _mm256_set1_ps(ds2), acc2);
+        c2 += ds2 * sx;
+
+        let b3 = &w3[i];
+        let r3 = _mm_loadu_si128(b3.qs.as_ptr() as *const __m128i);
+        let qw3 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r3, 4), mask), _mm_and_si128(r3, mask));
+        let ds3 = b3.scale * xs;
+        acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(zero, qw3, qx)), _mm256_set1_ps(ds3), acc3);
+        c3 += ds3 * sx;
+    }
+
+    (
+        hsum256_ps(acc0) - 8.0 * c0,
+        hsum256_ps(acc1) - 8.0 * c1,
+        hsum256_ps(acc2) - 8.0 * c2,
+        hsum256_ps(acc3) - 8.0 * c3,
     )
 }
 

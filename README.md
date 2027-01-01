@@ -37,7 +37,7 @@ No Python, no PyTorch, no Rust toolchain, and no external API keys required.
 | **macOS (Apple Silicon)** | [`nyrak-macos-arm64`](https://github.com/Parvathy333/nyrak/releases/latest) | `chmod +x nyrak-macos-arm64 && ./nyrak-macos-arm64` |
 
 1. Download the binary for your OS from **[Releases](https://github.com/Parvathy333/nyrak/releases/latest)**.
-2. **Default launch (`nyrak` / `nyrak tui`):** Opens the lightweight clickable pure-Rust terminal UI (mouse + keyboard, model sidebar, collapsible `<think>...</think>` toggle, live `tok/s` & `pp tok/s`, and clickable chips for `-c`, `kv_type`, `threads`, `temp`, `top_p`, `top_k`, `repeat_penalty`, and chat template).
+2. **Default launch (`nyrak` / `nyrak tui`):** Opens the lightweight clickable pure-Rust terminal UI (live token streaming, working `[Stop]` / `Esc` / `Ctrl+C` cancel, mouse + keyboard, model sidebar, collapsible `<think>...</think>` toggle, live `tok/s` & `pp tok/s`, and clickable chips for `-c`, `kv_type`, `threads`, `temp`, `top_p`, `top_k`, `repeat_penalty`, and chat template).
 3. **Optional browser UI / API server:** Run `nyrak serve --port 8787 --models ./models --kv-type q8_0` (or `nyrak ui` to auto-open your browser on `127.0.0.1:8787`).
 4. Drop any compatible open-weight **`.gguf`** model into your `models` folder.
 
@@ -95,7 +95,7 @@ Nyrak reads `general.architecture` from GGUF metadata and dispatches automatical
 > **Honest verification matrix:**
 > - **Tested on real GGUF weights:** `stories15M-q4_0` / `q8_0` (CLI, `mmap`, `quantize`, `autotune --model`, `serve`/OpenAI API, `F32`/`F16`/`Q8_0` KV), `tinyllama-1.1b-chat-v1.0.Q4_0` (`14.65 tok/s` on Ryzen 3 3250U), `qwen2.5-1.5b-instruct-q4_0` (`9.24 tok/s` on Ryzen 3 3250U), and `Grison-50M` (F32, 96–119 tok/s on Core 5 210H per user report).
 > - **Verified via synthetic unit & end-to-end tests (`70` total, plus `--features vulkan` check):** `lfm2moe` / `shortconv` + per-layer `head_count_kv` doctor/runtime sizing, `Utf8StreamDecoder` split multi-byte GPT-2 BPE reassembly, integer-pair `encode_gpt2` merges + `lfm2`/`llama3` digit pre-tokenization, `add_bos_token=false`, chunked prefill cancellation, TUI helpers (`parse_sgr_mouse`, `filter_think_blocks`), `Qwen3`, `Gemma 1/2/3`, `Phi-3/4`, `Mixtral`/`Qwen-MoE`, `DeepSeek2 MLA`, `Q4_K`/`Q6_K`/`Q4_1`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_XS` decoders, `Grison` chat template, `doctor` ctx capping & unknown-dtype byte sizing, and `--features vulkan` offload auto-fallback.
-> - **Not yet verified / deferred honestly:** real `LFM2.5-8B-A1B-Q4_K_M.gguf` parity testing vs `llama.cpp` (model file not present on this 8 GB dev laptop), `qwen35moe` / `lfm3` / `dory2`, raw on-disk 18B/34B/144B/210B zero-copy `Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` views (`ExtQuantMatrix` already uses zero-copy `mmap`), integer `maddubs` kernels inside `quants_ext.rs`, 4-row `Q4_K`/`Q6_K` tiling, `vpdpbusd` (`avxvnni`) inner loop (runtime feature-detected only), group-by-expert MoE prefill batching, `4xB` prefill register blocking, vision/audio `mmproj` encoders, and compiled GPU compute shaders.
+> - **Not yet verified / deferred honestly:** real `LFM2.5-8B-A1B-Q4_K_M.gguf` parity testing vs `llama.cpp` (model file not present on this 8 GB dev laptop), `qwen35moe` / `lfm3` / `dory2`, raw on-disk 18B/34B/144B/210B zero-copy `Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` views (`ExtQuantMatrix` already uses zero-copy `mmap`), integer `maddubs` kernels inside `quants_ext.rs`, 4-row `Q4_K`/`Q6_K` tiling, group-by-expert MoE prefill batching, `4xB` prefill register blocking, vision/audio `mmproj` encoders, and compiled GPU compute shaders.
 > - **Optional GPU feature flag (`--features vulkan`):** `Cargo.toml` defines an opt-in zero-dep `vulkan` feature with loader discovery and hybrid offload planning (`src/backend/gpu.rs`) that automatically falls back to `CpuBackend` when no compiled SPIR-V shaders are bundled. CUDA/Vulkan validation on NVIDIA GPUs can be automated via free Google Colab / Kaggle T4 notebooks.
 
 ---
@@ -113,11 +113,11 @@ Measured on a baseline laptop (**12th Gen Intel Core i3-1215U, 8 GB RAM, CPU-onl
 
 ### Matrix-Vector Kernels (`nyrak bench`, Intel Core i3-1215U)
 
-| Shape | FP32 (1T) | Q8_0 (1T) | Q4_0 (1T) | Q8_0 (4T SpinPool) | Q4_0 (4T SpinPool) |
+| Shape | FP32 (1T) | Q8_0 (1T) | Q4_0 (1T, `vpdpbusd`) | Q8_0 (4T SpinPool) | Q4_0 (4T, `vpdpbusd`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`1024 × 1024`** | `0.174 ms` (`12.06 GFLOP/s`) | `0.157 ms` (`13.40 GFLOP/s`) | `0.116 ms` (`18.08 GFLOP/s`) | **`0.027 ms` (`77.44 GFLOP/s`)** | **`0.033 ms` (`64.15 GFLOP/s`)** |
-| **`4096 × 4096`** | `4.019 ms` (`8.35 GFLOP/s`) | `2.014 ms` (`16.66 GFLOP/s`) | `1.957 ms` (`17.14 GFLOP/s`) | **`1.050 ms` (`31.96 GFLOP/s`)** | **`0.568 ms` (`59.05 GFLOP/s`)** |
-| **`32000 × 2048`** *(LM head)* | `17.096 ms` (`7.67 GFLOP/s`) | `6.697 ms` (`19.57 GFLOP/s`) | `4.321 ms` (`30.34 GFLOP/s`) | **`3.999 ms` (`32.78 GFLOP/s`)** | **`2.780 ms` (`47.14 GFLOP/s`)** |
+| **`1024 × 1024`** | `0.095 ms` (`22.00 GFLOP/s`) | `0.104 ms` (`20.10 GFLOP/s`) | **`0.087 ms` (`24.21 GFLOP/s`)** | **`0.027 ms` (`76.31 GFLOP/s`)** | `0.045 ms` (`46.96 GFLOP/s`) |
+| **`4096 × 4096`** | `5.538 ms` (`6.06 GFLOP/s`) | `1.875 ms` (`17.89 GFLOP/s`) | **`1.563 ms` (`21.47 GFLOP/s`)** | `0.737 ms` (`45.55 GFLOP/s`) | **`0.447 ms` (`75.03 GFLOP/s`)** |
+| **`32000 × 2048`** *(LM head)* | `24.152 ms` (`5.43 GFLOP/s`) | `9.902 ms` (`13.24 GFLOP/s`) | **`6.840 ms` (`19.16 GFLOP/s`)** | `4.284 ms` (`30.59 GFLOP/s`) | **`2.812 ms` (`46.61 GFLOP/s`)** |
 
 ### End-to-End Inference (`stories15M`, 4T, latest release build)
 

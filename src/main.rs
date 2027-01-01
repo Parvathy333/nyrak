@@ -62,11 +62,11 @@ fn run_info() {
             avail as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     }
-    println!("Quantization:       Direct Q8_0/Q4_0/Q4_K/Q6_K (integer AVX2 maddubs) + F16/Q5_0/Q5_1 import");
-    println!("Formats:            GGUF v2/v3 parser (header-only doctor · auto-detect arch & RoPE)");
-    println!("Tokenizer:          SentencePiece + GPT-2 ByteLevel BPE (GGUF metadata)");
-    println!("Architectures:      Llama-family & GPT-family (auto-dispatched via registry)");
-    println!("Differentiators:    int8 AVX2+FMA · lock-free SpinPool · direct K-quants · speculative · doctor · --json");
+    println!("Quantization:       Direct Q8_0/Q4_0/Q4_K/Q6_K (AVX2/AVX-VNNI) + packed Q4_1/Q2_K/Q3_K/Q5_K/IQ4_XS");
+    println!("Formats:            GGUF v2/v3 parser (zero-copy mmap · header-only doctor · auto arch/RoPE)");
+    println!("Tokenizer:          SentencePiece + GPT-2 ByteLevel BPE (UTF-8 stream · add_bos_token · pre)");
+    println!("Architectures:      Llama/Qwen/Gemma/Phi/MoE/LFM2-shortconv/DeepSeek2-MLA/GPT");
+    println!("Differentiators:    vpdpbusd/maddubs · F16C online-softmax KV · SpinPool (spin-then-park) · clickable TUI · --json");
 }
 
 fn run_doctor(args: &[String]) {

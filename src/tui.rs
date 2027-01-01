@@ -497,54 +497,139 @@ impl TuiApp {
             .collect();
 
         let tpl_name = self.tpl_name();
-        let (model, tok, detected, stops) = self.loaded.as_mut().unwrap();
+        let temp = TEMPS[self.temp_idx];
+        let top_p = TOP_PS[self.top_p_idx];
+        let top_k = TOP_KS[self.top_k_idx];
+        let repeat_penalty = REPEATS[self.repeat_idx];
+
+        let mut loaded = self.loaded.take().unwrap();
         let chosen_tpl = match tpl_name {
-            "auto" => *detected,
-            name => ChatTemplate::parse(name).unwrap_or(*detected),
+            "auto" => loaded.2,
+            name => ChatTemplate::parse(name).unwrap_or(loaded.2),
         };
         let prompt = chosen_tpl.format_messages(&chat_msgs);
-        let prompt_ids = tok.encode(&prompt, tok.should_add_bos());
+        let prompt_ids = loaded.1.encode(&prompt, loaded.1.should_add_bos());
+        let max_new = 512.min(loaded.0.config().context_len.saturating_sub(prompt_ids.len()));
         let mut sampler = Sampler::new(SamplerConfig {
-            temperature: TEMPS[self.temp_idx],
-            top_p: TOP_PS[self.top_p_idx],
-            top_k: TOP_KS[self.top_k_idx],
-            repeat_penalty: REPEATS[self.repeat_idx],
+            temperature: temp,
+            top_p,
+            top_k,
+            repeat_penalty,
             ..SamplerConfig::default()
         });
 
         self.cancel.store(false, Ordering::Release);
-        let mut utf8 = Utf8StreamDecoder::new();
-        let mut acc = String::new();
-        let res = generate_tokens_with_control(
-            model,
-            &mut sampler,
-            &prompt_ids,
-            512.min(model.config().context_len.saturating_sub(prompt_ids.len())),
-            stops,
-            Some(&self.cancel),
-            |id| {
-                let piece = utf8.push_token(tok, id);
-                if !piece.is_empty() {
-                    acc.push_str(&piece);
-                }
-            },
-        );
-        acc.push_str(&utf8.flush());
+        let cancel_bg = Arc::clone(&self.cancel);
+        let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<String, String>>();
+        let mut stop_hit = self
+            .hits
+            .iter()
+            .find(|h| matches!(h.action, UiAction::Stop))
+            .map(|h| (h.x1, h.y1, h.x2, h.y2));
+        if stop_hit.is_none() {
+            let _ = self.render(out);
+            stop_hit = self
+                .hits
+                .iter()
+                .find(|h| matches!(h.action, UiAction::Stop))
+                .map(|h| (h.x1, h.y1, h.x2, h.y2));
+        }
 
-        match res {
-            Ok((_, stats)) => {
+        let mut last_render = std::time::Instant::now();
+        let mut final_res: Option<Result<(Vec<usize>, crate::generate::GenerationStats)>> = None;
+
+        std::thread::scope(|s| {
+            let tx_bg = tx.clone();
+            let handle = s.spawn(move || {
+                let (model, tok, _detected, stops) = &mut loaded;
+                let mut utf8 = Utf8StreamDecoder::new();
+                let res = generate_tokens_with_control(
+                    model,
+                    &mut sampler,
+                    &prompt_ids,
+                    max_new,
+                    stops,
+                    Some(&cancel_bg),
+                    |id| {
+                        let piece = utf8.push_token(tok, id);
+                        if !piece.is_empty() {
+                            let _ = tx_bg.send(Ok(piece));
+                        }
+                    },
+                );
+                let tail = utf8.flush();
+                if !tail.is_empty() {
+                    let _ = tx_bg.send(Ok(tail));
+                }
+                drop(tx_bg);
+                (loaded, res)
+            });
+            drop(tx);
+
+            loop {
+                // Non-blocking poll for [Stop] click, Esc, or Ctrl+C while streaming live.
+                if term::poll_cancel_input(stop_hit) {
+                    self.cancel.store(true, Ordering::Release);
+                    self.status_note = "Stopping…".to_string();
+                    let _ = self.render(out);
+                }
+
+                let mut dirty = false;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ok(piece)) => {
+                            self.messages[msg_idx].content.push_str(&piece);
+                            dirty = true;
+                        }
+                        Ok(Err(e)) => {
+                            self.messages[msg_idx].content.push_str(&format!("[error: {e}]"));
+                            dirty = true;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if dirty && (disconnected || last_render.elapsed() >= std::time::Duration::from_millis(25)) {
+                    let _ = self.render(out);
+                    last_render = std::time::Instant::now();
+                }
+                if disconnected {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+
+            if let Ok((returned, res)) = handle.join() {
+                self.loaded = Some(returned);
+                final_res = Some(res);
+            }
+        });
+
+        match final_res {
+            Some(Ok((_, stats))) => {
                 self.last_tg = stats.decode_tokens_per_sec();
                 self.last_pp = stats.prefill_tokens_per_sec();
-                self.messages[msg_idx].content = acc;
+                let stopped = if stats.stopped_by_cancel { " · stopped" } else { "" };
                 self.messages[msg_idx].stats = format!(
-                    "{:.1} tg · {:.0} pp · {} tok",
+                    "{:.1} tg · {:.0} pp · {} tok{stopped}",
                     self.last_tg, self.last_pp, stats.generated_tokens
                 );
-                self.status_note = "Ready".to_string();
+                self.status_note = if stats.stopped_by_cancel {
+                    "Stopped".to_string()
+                } else {
+                    "Ready".to_string()
+                };
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 self.messages[msg_idx].content = format!("[error: {err}]");
                 self.status_note = "Generation error".to_string();
+            }
+            None => {
+                self.status_note = "Generation interrupted".to_string();
             }
         }
         Ok(())
@@ -809,6 +894,11 @@ mod term {
         platform::size().unwrap_or((100, 30))
     }
 
+    /// Non-blocking check for Escape, Ctrl+C, or a click on the `[Stop]` hitbox during streaming.
+    pub fn poll_cancel_input(stop_hit: Option<(usize, usize, usize, usize)>) -> bool {
+        platform::poll_cancel(stop_hit)
+    }
+
     #[cfg(target_os = "windows")]
     mod platform {
         use super::TermGuard;
@@ -835,6 +925,7 @@ mod term {
             bottom: i16,
         }
         #[repr(C)]
+        #[derive(Clone, Copy)]
         struct Coord {
             x: i16,
             y: i16,
@@ -848,6 +939,39 @@ mod term {
             max_window_size: Coord,
         }
 
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct KeyEventRecord {
+            b_key_down: i32,
+            w_repeat_count: u16,
+            w_virtual_key_code: u16,
+            w_virtual_scan_code: u16,
+            u_char: u16,
+            dw_control_key_state: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MouseEventRecord {
+            dw_mouse_position: Coord,
+            dw_button_state: u32,
+            dw_control_key_state: u32,
+            dw_event_flags: u32,
+        }
+        #[repr(C)]
+        union InputEventUnion {
+            key_event: KeyEventRecord,
+            mouse_event: MouseEventRecord,
+            _pad: [u32; 4],
+        }
+        #[repr(C)]
+        struct InputRecord {
+            event_type: u16,
+            event: InputEventUnion,
+        }
+
+        const KEY_EVENT: u16 = 0x0001;
+        const MOUSE_EVENT: u16 = 0x0002;
+
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
@@ -857,6 +981,75 @@ mod term {
                 h_console: *mut c_void,
                 lp_info: *mut ConsoleScreenBufferInfo,
             ) -> i32;
+            fn GetNumberOfConsoleInputEvents(h_console: *mut c_void, lpc_events: *mut u32) -> i32;
+            fn ReadConsoleInputW(
+                h_console: *mut c_void,
+                lp_buffer: *mut InputRecord,
+                n_length: u32,
+                lp_events_read: *mut u32,
+            ) -> i32;
+        }
+
+        pub fn poll_cancel(stop_hit: Option<(usize, usize, usize, usize)>) -> bool {
+            unsafe {
+                let h_in = GetStdHandle(STD_INPUT_HANDLE);
+                let mut count = 0u32;
+                if GetNumberOfConsoleInputEvents(h_in, &mut count) == 0 || count == 0 {
+                    return false;
+                }
+                let to_read = count.min(16);
+                let mut records: [InputRecord; 16] = std::mem::zeroed();
+                let mut read = 0u32;
+                if ReadConsoleInputW(h_in, records.as_mut_ptr(), to_read, &mut read) == 0 {
+                    return false;
+                }
+                let slice = &records[..read as usize];
+                let mut vt = String::new();
+                for rec in slice {
+                    if rec.event_type == KEY_EVENT {
+                        let ke = rec.event.key_event;
+                        if ke.b_key_down != 0 {
+                            if ke.u_char == 3 {
+                                return true;
+                            }
+                            if ke.u_char != 0 {
+                                if let Some(ch) = char::from_u32(ke.u_char as u32) {
+                                    vt.push(ch);
+                                }
+                            } else if ke.w_virtual_key_code == 0x1B && slice.len() == 1 {
+                                return true;
+                            }
+                        }
+                    } else if rec.event_type == MOUSE_EVENT {
+                        let me = rec.event.mouse_event;
+                        // Left button pressed (`0x01`) with no move flag (`0`).
+                        if me.dw_event_flags == 0 && (me.dw_button_state & 0x01) != 0 {
+                            if let Some((x1, y1, x2, y2)) = stop_hit {
+                                let x = me.dw_mouse_position.x as usize + 1;
+                                let y = me.dw_mouse_position.y as usize + 1;
+                                if x >= x1 && x <= x2 && y >= y1 && y <= y2 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if vt == "\x1b" {
+                    return true;
+                }
+                if let Some(rest) = vt.strip_prefix("\x1b[<") {
+                    if let Some((btn, x, y, press)) = super::super::parse_sgr_mouse(rest) {
+                        if press && btn == 0 {
+                            if let Some((x1, y1, x2, y2)) = stop_hit {
+                                if x >= x1 && x <= x2 && y >= y1 && y <= y2 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
         }
 
         pub fn enter_raw() -> Result<TermGuard> {
@@ -952,6 +1145,10 @@ mod term {
             let cols = it.next()?.parse().ok()?;
             Some((cols, rows))
         }
+
+        pub fn poll_cancel(_stop_hit: Option<(usize, usize, usize, usize)>) -> bool {
+            false
+        }
     }
 
     #[cfg(all(not(target_os = "windows"), not(unix)))]
@@ -965,6 +1162,9 @@ mod term {
         pub fn restore(_g: &TermGuard) {}
         pub fn size() -> Option<(usize, usize)> {
             Some((100, 30))
+        }
+        pub fn poll_cancel(_stop_hit: Option<(usize, usize, usize, usize)>) -> bool {
+            false
         }
     }
 }
